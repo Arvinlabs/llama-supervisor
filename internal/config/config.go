@@ -135,15 +135,15 @@ type LazyGroup struct {
 	StartCommand string `yaml:"startCommand"`
 	// StopCommand shell command that stops the backend, run when the idle timeout is crossed
 	StopCommand string `yaml:"stopCommand"`
-	// PromptCache when true, the supervisor saves the slot's prompt cache to a file
-	// (POST /slots/{id}?action=save) right before stopping the backend and restores
-	// it (POST /slots/{id}?action=restore) right after a started backend is ready.
-	// The backend must be started with a --slot-save-path directory for these endpoints
+	// PromptCache when true, the supervisor saves every backend slot's prompt cache
+	// to a file (POST /slots/{id}?action=save) right before stopping the backend and
+	// restores it (POST /slots/{id}?action=restore) right after a started backend is
+	// ready; the slot list comes from GET /slots. The backend must be started with a
+	// --slot-save-path directory for these endpoints
 	PromptCache bool `yaml:"promptCache"`
-	// CacheSlot the slot id whose prompt cache is saved/restored, default 0
-	CacheSlot int `yaml:"cacheSlot"`
-	// CacheFile the prompt cache file name, relative to the backend's --slot-save-path
-	// directory; empty (default) means "slot_cache.bin"
+	// CacheFile the prompt cache file name template, relative to the backend's
+	// --slot-save-path directory: {id} is replaced with the slot id, so every slot's
+	// cache lives in its own file; empty (default) means "slot_{id}.bin"
 	CacheFile string `yaml:"cacheFile"`
 }
 
@@ -151,13 +151,13 @@ func (g *LazyGroup) Enabled() bool {
 	return g != nil && g.Enable
 }
 
-// CacheFileName returns the group's effective prompt cache file name
-// (default "slot_cache.bin")
+// CacheFileName returns the group's effective prompt cache file name template
+// (default "slot_{id}.bin")
 func (g *LazyGroup) CacheFileName() string {
 	if g != nil && g.CacheFile != "" {
 		return g.CacheFile
 	}
-	return "slot_cache.bin"
+	return "slot_{id}.bin"
 }
 
 // EffectiveCooldown returns the error guard's effective cooldown: the configured
@@ -446,8 +446,8 @@ func LoadConfig(path string) (Config, error) {
 		if cfg.Lazy.Interval < 0 {
 			return cfg, fmt.Errorf("lazy interval %d: must not be negative", cfg.Lazy.Interval)
 		}
-		if cfg.Lazy.CacheSlot < 0 {
-			return cfg, fmt.Errorf("lazy cacheSlot %d: must not be negative", cfg.Lazy.CacheSlot)
+		if cfg.Lazy.PromptCache && cfg.Lazy.CacheFile != "" && !strings.Contains(cfg.Lazy.CacheFile, "{id}") {
+			return cfg, fmt.Errorf("lazy cacheFile %q: must contain the {id} slot template", cfg.Lazy.CacheFile)
 		}
 	}
 	return cfg, nil

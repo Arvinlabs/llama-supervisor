@@ -12,6 +12,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,11 +45,10 @@ type Policy struct {
 	up       func() bool // current backend liveness verdict (the supervisor health tracker)
 	set      func(bool)  // force the liveness state once it is known (after a start/stop)
 
-	// slot prompt cache support (when g.PromptCache): the cache is saved before
-	// the idle stop and restored right after a started backend is ready
+	// slot prompt cache support (when g.PromptCache): every slot's cache is saved
+	// before the idle stop and restored right after a started backend is ready
 	promptCache bool
-	cacheSlot   int
-	cacheFile   string
+	cacheFile   string // file name template, {id} = the slot id
 	apiKey      string // global backend API key (not sent when empty)
 
 	mu       sync.Mutex
@@ -78,7 +79,6 @@ func New(ctx context.Context, backend string, g *config.LazyGroup, interval time
 		up:          up,
 		set:         set,
 		promptCache: g.PromptCache,
-		cacheSlot:   g.CacheSlot,
 		cacheFile:   g.CacheFileName(),
 		apiKey:      apiKey,
 	}
@@ -129,7 +129,7 @@ func (l *Policy) StartAsync() bool {
 func (l *Policy) stopBackend() bool {
 	log.Printf("[lazy] idle timeout crossed, stopping the backend")
 	if l.promptCache {
-		l.cacheRequest("save")
+		l.cacheSlots("save")
 	}
 	if !command.RunCommand(l.ctx, "lazy-stop", l.stopCmd) {
 		return false
@@ -184,7 +184,7 @@ func (l *Policy) waitReady() {
 		if ok {
 			log.Print("[lazy] backend ready")
 			if l.promptCache {
-				l.cacheRequest("restore")
+				l.cacheSlots("restore")
 			}
 			l.set(true)
 			return
@@ -198,19 +198,77 @@ func (l *Policy) waitReady() {
 	}
 }
 
-// cacheRequest saves (action "save", on the idle stop) or restores (action
-// "restore", after a backend start) the configured slot's prompt cache via the
-// backend's POST /slots/{id}?action= endpoint (the file lives in the backend's
+// cacheSlots saves (action "save", on the idle stop) or restores (action
+// "restore", after a backend start) every backend slot's prompt cache: the slot
+// list comes from GET /slots and each slot's cache goes to its own file (the
+// cacheFile template with {id} replaced by the slot id, in the backend's
 // --slot-save-path directory); failures only log, they never block the
 // lifecycle
-func (l *Policy) cacheRequest(action string) {
-	body, _ := json.Marshal(map[string]string{"filename": l.cacheFile})
+func (l *Policy) cacheSlots(action string) {
+	ids, err := l.fetchSlotIDs()
+	if err != nil {
+		log.Printf("[lazy] prompt cache %s skipped (cannot list the backend slots): %v", action, err)
+		return
+	}
+	if len(ids) == 0 {
+		log.Printf("[lazy] prompt cache %s skipped: the backend reports no slots", action)
+		return
+	}
+	for _, id := range ids {
+		l.cacheRequest(action, id)
+	}
+}
+
+// fetchSlotIDs lists the backend's slot ids (GET /slots)
+func (l *Policy) fetchSlotIDs() ([]int, error) {
 	ctx, cancel := context.WithTimeout(l.ctx, cacheTimeout)
 	defer cancel()
-	url := fmt.Sprintf("%s/slots/%d?action=%s", l.backend, l.cacheSlot, action)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.backend+"/slots", nil)
+	if err != nil {
+		return nil, err
+	}
+	if l.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+l.apiKey)
+	}
+	resp, err := (&http.Client{Timeout: cacheTimeout}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, data)
+	}
+	var slots []struct {
+		ID int `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&slots); err != nil {
+		return nil, fmt.Errorf("decode /slots: %w", err)
+	}
+	ids := make([]int, 0, len(slots))
+	for _, s := range slots {
+		ids = append(ids, s.ID)
+	}
+	return ids, nil
+}
+
+// cacheName renders the cache file name template for a slot ({id} = the slot id)
+func (l *Policy) cacheName(id int) string {
+	return strings.ReplaceAll(l.cacheFile, "{id}", strconv.Itoa(id))
+}
+
+// cacheRequest saves or restores one slot's prompt cache via the backend's
+// POST /slots/{id}?action= endpoint (the file lives in the backend's
+// --slot-save-path directory); failures only log, they never block the lifecycle
+func (l *Policy) cacheRequest(action string, id int) {
+	name := l.cacheName(id)
+	body, _ := json.Marshal(map[string]string{"filename": name})
+	ctx, cancel := context.WithTimeout(l.ctx, cacheTimeout)
+	defer cancel()
+	url := fmt.Sprintf("%s/slots/%d?action=%s", l.backend, id, action)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed: %v", action, err)
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, id, name, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -220,18 +278,18 @@ func (l *Policy) cacheRequest(action string) {
 	client := &http.Client{Timeout: cacheTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, l.cacheSlot, l.cacheFile, err)
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, id, name, err)
 		return
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): read response: %v", action, l.cacheSlot, l.cacheFile, err)
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): read response: %v", action, id, name, err)
 		return
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): HTTP %d: %s", action, l.cacheSlot, l.cacheFile, resp.StatusCode, data)
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): HTTP %d: %s", action, id, name, resp.StatusCode, data)
 		return
 	}
-	log.Printf("[lazy] prompt cache %s done (slot %d, %s): %s", action, l.cacheSlot, l.cacheFile, data)
+	log.Printf("[lazy] prompt cache %s done (slot %d, %s): %s", action, id, name, data)
 }

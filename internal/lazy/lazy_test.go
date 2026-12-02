@@ -239,27 +239,33 @@ func TestConsumeIdleRearmsAfterNextRequest(t *testing.T) {
 }
 
 // when the prompt cache is enabled, a started backend that becomes ready gets
-// the slot cache restored (POST /slots/{id}?action=restore with the file name)
+// the cache of every slot (the list from GET /slots) restored (POST
+// /slots/{id}?action=restore, the {id} template file name per slot)
 func TestStartRestoresPromptCacheWhenReady(t *testing.T) {
 	health := &healthState{} // down
 	var mu sync.Mutex
-	var gotQuery, gotBody, gotAuth string
-	var restored bool
+	var restored map[string]string // slot path -> file name
+	var gotAuth string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if r.URL.Path == "/slots/2" && r.URL.Query().Get("action") == "restore" {
+		if r.URL.Path == "/slots" {
+			w.Write([]byte(`[{"id":2},{"id":3}]`))
+			return
+		}
+		if (r.URL.Path == "/slots/2" || r.URL.Path == "/slots/3") && r.URL.Query().Get("action") == "restore" {
 			data, _ := io.ReadAll(r.Body)
 			mu.Lock()
-			gotQuery = r.URL.RawQuery
-			gotBody = string(data)
+			if restored == nil {
+				restored = map[string]string{}
+			}
+			restored[r.URL.Path] = string(data)
 			gotAuth = r.Header.Get("Authorization")
-			restored = true
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"id_slot":2,"filename":"my_cache.bin","n_restored":123}`))
+			w.Write([]byte(`{"n_restored":123}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -270,48 +276,55 @@ func TestStartRestoresPromptCacheWhenReady(t *testing.T) {
 	defer cancel()
 	g := &config.LazyGroup{
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
-		PromptCache: true, CacheSlot: 2, CacheFile: "my_cache.bin",
+		PromptCache: true, CacheFile: "my_cache_{id}.bin",
 	}
 	p := New(ctx, backend.URL, g, time.Second, "sekret", health.up, health.set)
 
 	if !p.StartAsync() {
 		t.Fatal("StartAsync must trigger a start on a down backend")
 	}
-	waitFor(t, "the restore call", 5*time.Second, func() bool {
+	waitFor(t, "both slot restores", 5*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return restored
+		return len(restored) == 2
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	if gotQuery != "action=restore" {
-		t.Fatalf("restore query = %q, want action=restore", gotQuery)
+	if want := `{"filename":"my_cache_2.bin"}`; restored["/slots/2"] != want {
+		t.Fatalf("restore for slot 2 = %q, want %q", restored["/slots/2"], want)
 	}
-	if gotBody != `{"filename":"my_cache.bin"}` {
-		t.Fatalf("restore body = %q, want %q", gotBody, `{"filename":"my_cache.bin"}`)
+	if want := `{"filename":"my_cache_3.bin"}`; restored["/slots/3"] != want {
+		t.Fatalf("restore for slot 3 = %q, want %q", restored["/slots/3"], want)
 	}
 	if gotAuth != "Bearer sekret" {
 		t.Fatalf("restore auth = %q, want %q", gotAuth, "Bearer sekret")
 	}
-	// the tracker is marked up only after the restore finished
+	// the tracker is marked up only after the restores finished
 	waitFor(t, "the health tracker to be marked up", 5*time.Second, health.up)
 }
 
-// when the prompt cache is enabled, the idle stop saves the slot cache
-// (POST /slots/{id}?action=save) before running the stop command
+// when the prompt cache is enabled, the idle stop saves the cache of every
+// slot (POST /slots/{id}?action=save, default slot_{id}.bin names) before
+// running the stop command
 func TestStopSavesPromptCacheFirst(t *testing.T) {
 	health := &healthState{alive: true}
 	var mu sync.Mutex
-	var order []string
-	saved := false
+	var saved map[string]string // slot path -> file name
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/slots/0" && r.URL.Query().Get("action") == "save" {
+		if r.URL.Path == "/slots" {
+			w.Write([]byte(`[{"id":0},{"id":1}]`))
+			return
+		}
+		if (r.URL.Path == "/slots/0" || r.URL.Path == "/slots/1") && r.URL.Query().Get("action") == "save" {
+			data, _ := io.ReadAll(r.Body)
 			mu.Lock()
-			order = append(order, "save")
-			saved = true
+			if saved == nil {
+				saved = map[string]string{}
+			}
+			saved[r.URL.Path] = string(data)
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"id_slot":0,"filename":"slot_cache.bin","n_saved":42}`))
+			w.Write([]byte(`{"n_saved":42}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -322,7 +335,7 @@ func TestStopSavesPromptCacheFirst(t *testing.T) {
 	defer cancel()
 	g := &config.LazyGroup{
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
-		PromptCache: true, // default slot 0 and default file name
+		PromptCache: true, // default file template
 	}
 	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
 	p.stopCmd = "true"
@@ -334,9 +347,43 @@ func TestStopSavesPromptCacheFirst(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !saved {
-		t.Fatal("the cache save was not requested before the stop")
+	if len(saved) != 2 {
+		t.Fatalf("saves = %v, want both slots", saved)
 	}
+	if want := `{"filename":"slot_0.bin"}`; saved["/slots/0"] != want {
+		t.Fatalf("save for slot 0 = %q, want %q", saved["/slots/0"], want)
+	}
+	if want := `{"filename":"slot_1.bin"}`; saved["/slots/1"] != want {
+		t.Fatalf("save for slot 1 = %q, want %q", saved["/slots/1"], want)
+	}
+}
+
+// when listing the slots fails (e.g. the backend runs with --no-slots), the
+// cache save/restore is skipped and the lifecycle proceeds
+func TestCacheSkippedWhenSlotListFails(t *testing.T) {
+	health := &healthState{alive: true}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := &config.LazyGroup{
+		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
+		PromptCache: true,
+	}
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+	p.stopCmd = "true"
+
+	p.OnHTTPRequest()
+	p.tracker.ForceDue()
+	if !p.ConsumeIdle() {
+		t.Fatal("the stop must proceed even when the slot list cannot be fetched")
+	}
+	waitFor(t, "the health tracker to be marked down", 2*time.Second, func() bool {
+		return !health.up()
+	})
 }
 
 // without the prompt cache switch nothing is saved on stop nor restored on start
