@@ -32,6 +32,17 @@ lazy:
   startCommand: "sudo /usr/bin/supervisorctl start llama"
   # shell command that stops the backend, run when the idle timeout is crossed
   stopCommand: "sudo /usr/bin/supervisorctl stop llama"
+  # save/restore the slot prompt cache across lifecycle (the backend must be
+  # started with a --slot-save-path directory): when enabled the cache of the
+  # configured slot is saved (POST /slots/{id}?action=save) right before the
+  # backend is stopped and restored (POST /slots/{id}?action=restore) right
+  # after a started backend is ready
+  promptCache: false
+  # slot id whose prompt cache is saved/restored, default 0
+  cacheSlot: 0
+  # cache file name, relative to the backend's --slot-save-path directory,
+  # default "slot_cache.bin"
+  cacheFile: ""
 
 # ===== restart config: enabled when enable is true =====
 restart:

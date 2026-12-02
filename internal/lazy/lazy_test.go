@@ -2,10 +2,12 @@ package lazy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,7 +51,7 @@ func newTestPolicy(t *testing.T, backend string, h *healthState) *Policy {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	g := &config.LazyGroup{Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true"}
-	return New(ctx, backend, g, time.Second, h.up, h.set)
+	return New(ctx, backend, g, time.Second, "", h.up, h.set)
 }
 
 // the start is async: the call returns immediately, the start command runs, and
@@ -233,5 +235,147 @@ func TestConsumeIdleRearmsAfterNextRequest(t *testing.T) {
 	p.tracker.ForceDue()
 	if !p.ConsumeIdle() {
 		t.Fatal("after a new request the next crossing must trigger again")
+	}
+}
+
+// when the prompt cache is enabled, a started backend that becomes ready gets
+// the slot cache restored (POST /slots/{id}?action=restore with the file name)
+func TestStartRestoresPromptCacheWhenReady(t *testing.T) {
+	health := &healthState{} // down
+	var mu sync.Mutex
+	var gotQuery, gotBody, gotAuth string
+	var restored bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Path == "/slots/2" && r.URL.Query().Get("action") == "restore" {
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			gotQuery = r.URL.RawQuery
+			gotBody = string(data)
+			gotAuth = r.Header.Get("Authorization")
+			restored = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"id_slot":2,"filename":"my_cache.bin","n_restored":123}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := &config.LazyGroup{
+		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
+		PromptCache: true, CacheSlot: 2, CacheFile: "my_cache.bin",
+	}
+	p := New(ctx, backend.URL, g, time.Second, "sekret", health.up, health.set)
+
+	if !p.StartAsync() {
+		t.Fatal("StartAsync must trigger a start on a down backend")
+	}
+	waitFor(t, "the restore call", 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return restored
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if gotQuery != "action=restore" {
+		t.Fatalf("restore query = %q, want action=restore", gotQuery)
+	}
+	if gotBody != `{"filename":"my_cache.bin"}` {
+		t.Fatalf("restore body = %q, want %q", gotBody, `{"filename":"my_cache.bin"}`)
+	}
+	if gotAuth != "Bearer sekret" {
+		t.Fatalf("restore auth = %q, want %q", gotAuth, "Bearer sekret")
+	}
+	// the tracker is marked up only after the restore finished
+	waitFor(t, "the health tracker to be marked up", 5*time.Second, health.up)
+}
+
+// when the prompt cache is enabled, the idle stop saves the slot cache
+// (POST /slots/{id}?action=save) before running the stop command
+func TestStopSavesPromptCacheFirst(t *testing.T) {
+	health := &healthState{alive: true}
+	var mu sync.Mutex
+	var order []string
+	saved := false
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slots/0" && r.URL.Query().Get("action") == "save" {
+			mu.Lock()
+			order = append(order, "save")
+			saved = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"id_slot":0,"filename":"slot_cache.bin","n_saved":42}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := &config.LazyGroup{
+		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
+		PromptCache: true, // default slot 0 and default file name
+	}
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+	p.stopCmd = "true"
+
+	p.OnHTTPRequest()
+	p.tracker.ForceDue()
+	if !p.ConsumeIdle() {
+		t.Fatal("ConsumeIdle must run the stop command when the window is crossed")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !saved {
+		t.Fatal("the cache save was not requested before the stop")
+	}
+}
+
+// without the prompt cache switch nothing is saved on stop nor restored on start
+func TestNoCacheTrafficWhenDisabled(t *testing.T) {
+	health := &healthState{} // down
+	var mu sync.Mutex
+	cacheCalls := 0
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/slots/") {
+			mu.Lock()
+			cacheCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := &config.LazyGroup{Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true"}
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+
+	p.StartAsync()
+	waitFor(t, "the health tracker to be marked up", 5*time.Second, health.up)
+
+	health.alive = true
+	p.OnHTTPRequest()
+	p.tracker.ForceDue()
+	p.ConsumeIdle()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if cacheCalls != 0 {
+		t.Fatalf("cache calls = %d, want 0 with the switch off", cacheCalls)
 	}
 }

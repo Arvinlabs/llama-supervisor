@@ -209,7 +209,7 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	// needs a cloud route
 	p.cloudFallback = cfg.Cloud.Enabled() && config.CloudFallback(cfg)
 	if cfg.Lazy.Enabled() {
-		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), p.health.up, p.health.set)
+		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), cfg.ApiKey, p.health.up, p.health.set)
 	}
 	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil {
 		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard and lazy all disabled, proxying only")
@@ -524,7 +524,13 @@ func (p *Supervisor) pollHealth(ctx context.Context) {
 		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		up := err == nil
 		if up {
-			_ = conn.Close()
+			defer conn.Close()
+		}
+		// a lazy start is being settled (readiness wait or prompt-cache restore):
+		// its port is already reachable, but it must not be marked up before the
+		// settle finishes - the settle marks it up itself
+		if up && !p.health.up() && p.lazy != nil && p.lazy.SettleActive() {
+			return
 		}
 		if p.health.up() != up {
 			log.Printf("[health] backend %s is %s", addr, map[bool]string{true: "up", false: "down"}[up])

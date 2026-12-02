@@ -5,10 +5,15 @@
 package lazy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
@@ -19,6 +24,10 @@ import (
 // readyWaitTimeout bounds the readiness wait after a start: a very slow model
 // load just defers the health settle to the regular poller
 const readyWaitTimeout = 10 * time.Minute
+
+// cacheTimeout bounds a prompt cache save/restore request: a large context's
+// KV cache is a big file, but the transfer itself is fast
+const cacheTimeout = 5 * time.Minute
 
 // Policy manages the backend lifecycle around traffic: an asynchronous start
 // when the backend is down, and a stop when it has been idle for interval
@@ -34,20 +43,44 @@ type Policy struct {
 	up       func() bool // current backend liveness verdict (the supervisor health tracker)
 	set      func(bool)  // force the liveness state once it is known (after a start/stop)
 
+	// slot prompt cache support (when g.PromptCache): the cache is saved before
+	// the idle stop and restored right after a started backend is ready
+	promptCache bool
+	cacheSlot   int
+	cacheFile   string
+	apiKey      string // global backend API key (not sent when empty)
+
 	mu       sync.Mutex
 	starting bool // a start command is in flight: concurrent requests do not stack start commands
+
+	// settling (atomic int) is true while a start is being settled (the
+	// readiness wait and the prompt-cache restore): the supervisor's health
+	// poller must not mark the backend up in that window - the backend's port
+	// is reachable long before its model and cache are ready
+	settling int32
+}
+
+// SettleActive reports whether a start is being settled (readiness wait or
+// prompt-cache restore in flight): the health poller must not force the
+// liveness state up in that window (the settle marks it up once done)
+func (l *Policy) SettleActive() bool {
+	return atomic.LoadInt32(&l.settling) == 1
 }
 
 // New creates the policy; interval is the idle-stop threshold, up/set are the
-// supervisor's health state accessors
-func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, up func() bool, set func(bool)) *Policy {
+// supervisor's health state accessors, apiKey is the global backend API key
+func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, set func(bool)) *Policy {
 	l := &Policy{
-		ctx:      ctx,
-		backend:  backend,
-		startCmd: g.StartCommand,
-		stopCmd:  g.StopCommand,
-		up:       up,
-		set:      set,
+		ctx:         ctx,
+		backend:     backend,
+		startCmd:    g.StartCommand,
+		stopCmd:     g.StopCommand,
+		up:          up,
+		set:         set,
+		promptCache: g.PromptCache,
+		cacheSlot:   g.CacheSlot,
+		cacheFile:   g.CacheFileName(),
+		apiKey:      apiKey,
 	}
 	l.tracker = idle.NewLazy(interval, func(ctx context.Context) bool {
 		return l.stopBackend()
@@ -89,9 +122,15 @@ func (l *Policy) StartAsync() bool {
 }
 
 // stopBackend runs the stop command (from the background ticker, off the
-// request path) and marks the backend down as soon as it has run
+// request path) and marks the backend down as soon as it has run. When the
+// prompt cache is enabled the slot's cache is saved (the backend must still be
+// up for that) before the stop command runs; a save failure only logs - the
+// backend is stopped anyway (a lost cache is better than a stuck backend)
 func (l *Policy) stopBackend() bool {
 	log.Printf("[lazy] idle timeout crossed, stopping the backend")
+	if l.promptCache {
+		l.cacheRequest("save")
+	}
 	if !command.RunCommand(l.ctx, "lazy-stop", l.stopCmd) {
 		return false
 	}
@@ -121,9 +160,13 @@ func (l *Policy) startBackend() {
 }
 
 // waitReady polls the backend /health every 0.5s until the service is truly
-// ready (2xx), then marks the tracker up; bounded by readTimeout, so a very
-// slow model load just defers the settle to the regular health poller
+// ready (2xx), restores the prompt cache (when enabled), then marks the
+// tracker up - so the backend only serves traffic once its cache is loaded;
+// bounded by readyWaitTimeout, so a very slow model load just defers the
+// settle to the regular health poller
 func (l *Policy) waitReady() {
+	atomic.StoreInt32(&l.settling, 1)
+	defer atomic.StoreInt32(&l.settling, 0)
 	ctx, cancel := context.WithTimeout(l.ctx, readyWaitTimeout)
 	defer cancel()
 	log.Printf("[lazy] waiting for backend %s to be ready", l.backend)
@@ -140,6 +183,9 @@ func (l *Policy) waitReady() {
 		}
 		if ok {
 			log.Print("[lazy] backend ready")
+			if l.promptCache {
+				l.cacheRequest("restore")
+			}
 			l.set(true)
 			return
 		}
@@ -150,4 +196,42 @@ func (l *Policy) waitReady() {
 			return
 		}
 	}
+}
+
+// cacheRequest saves (action "save", on the idle stop) or restores (action
+// "restore", after a backend start) the configured slot's prompt cache via the
+// backend's POST /slots/{id}?action= endpoint (the file lives in the backend's
+// --slot-save-path directory); failures only log, they never block the
+// lifecycle
+func (l *Policy) cacheRequest(action string) {
+	body, _ := json.Marshal(map[string]string{"filename": l.cacheFile})
+	ctx, cancel := context.WithTimeout(l.ctx, cacheTimeout)
+	defer cancel()
+	url := fmt.Sprintf("%s/slots/%d?action=%s", l.backend, l.cacheSlot, action)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		log.Printf("[lazy] prompt cache %s failed: %v", action, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if l.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+l.apiKey)
+	}
+	client := &http.Client{Timeout: cacheTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, l.cacheSlot, l.cacheFile, err)
+		return
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if err != nil {
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): read response: %v", action, l.cacheSlot, l.cacheFile, err)
+		return
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): HTTP %d: %s", action, l.cacheSlot, l.cacheFile, resp.StatusCode, data)
+		return
+	}
+	log.Printf("[lazy] prompt cache %s done (slot %d, %s): %s", action, l.cacheSlot, l.cacheFile, data)
 }
