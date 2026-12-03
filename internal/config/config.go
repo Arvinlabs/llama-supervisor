@@ -135,12 +135,12 @@ type LazyGroup struct {
 	StartCommand string `yaml:"startCommand"`
 	// StopCommand shell command that stops the backend, run when the idle timeout is crossed
 	StopCommand string `yaml:"stopCommand"`
-	// PromptCache when true, the supervisor saves every backend slot's prompt cache
+	// SlotCache when true, the supervisor saves every backend slot's prompt cache
 	// to a file (POST /slots/{id}?action=save) right before stopping the backend and
 	// restores it (POST /slots/{id}?action=restore) right after a started backend is
 	// ready; the slot list comes from GET /slots. The backend must be started with a
 	// --slot-save-path directory for these endpoints
-	PromptCache bool `yaml:"promptCache"`
+	SlotCache bool `yaml:"slotCache"`
 	// CacheFile the prompt cache file name template, relative to the backend's
 	// --slot-save-path directory: {id} is replaced with the slot id, so every slot's
 	// cache lives in its own file; empty (default) means "slot_{id}.bin"
@@ -463,7 +463,7 @@ func LoadConfig(path string) (Config, error) {
 		if cfg.Lazy.Interval < 0 {
 			return cfg, fmt.Errorf("lazy interval %d: must not be negative", cfg.Lazy.Interval)
 		}
-		if cfg.Lazy.PromptCache && cfg.Lazy.CacheFile != "" && !strings.Contains(cfg.Lazy.CacheFile, "{id}") {
+		if cfg.Lazy.SlotCache && cfg.Lazy.CacheFile != "" && !strings.Contains(cfg.Lazy.CacheFile, "{id}") {
 			return cfg, fmt.Errorf("lazy cacheFile %q: must contain the {id} slot template", cfg.Lazy.CacheFile)
 		}
 	}

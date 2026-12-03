@@ -46,12 +46,12 @@ type Policy struct {
 	up       func() bool // current backend liveness verdict (the supervisor health tracker)
 	set      func(bool)  // force the liveness state once it is known (after a start/stop)
 
-	// slot prompt cache support (when g.PromptCache): every slot's cache is saved
+	// slot prompt cache support (when g.SlotCache): every slot's cache is saved
 	// before the idle stop and restored right after a started backend is ready
-	promptCache bool
-	cacheFile   string // file name template, {id} = the slot id
-	apiKey      string // global backend API key (not sent when empty)
-	syncStart   bool   // a request that triggers a start waits for the backend to be ready (lazy.sync)
+	slotCache bool
+	cacheFile string // file name template, {id} = the slot id
+	apiKey    string // global backend API key (not sent when empty)
+	syncStart bool   // a request that triggers a start waits for the backend to be ready (lazy.sync)
 
 	mu       sync.Mutex
 	starting bool // a start command is in flight: concurrent requests do not stack start commands
@@ -85,16 +85,16 @@ func (l *Policy) Sync() bool {
 // supervisor's health state accessors, apiKey is the global backend API key
 func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, set func(bool)) *Policy {
 	l := &Policy{
-		ctx:         ctx,
-		backend:     backend,
-		startCmd:    g.StartCommand,
-		stopCmd:     g.StopCommand,
-		up:          up,
-		set:         set,
-		promptCache: g.PromptCache,
-		cacheFile:   g.CacheFileName(),
-		apiKey:      apiKey,
-		syncStart:   g.SyncEnabled(),
+		ctx:       ctx,
+		backend:   backend,
+		startCmd:  g.StartCommand,
+		stopCmd:   g.StopCommand,
+		up:        up,
+		set:       set,
+		slotCache: g.SlotCache,
+		cacheFile: g.CacheFileName(),
+		apiKey:    apiKey,
+		syncStart: g.SyncEnabled(),
 	}
 	l.tracker = idle.NewLazy(interval, func(ctx context.Context) bool {
 		return l.stopBackend()
@@ -174,7 +174,7 @@ func (l *Policy) StartAndWait(ctx context.Context) bool {
 // backend is stopped anyway (a lost cache is better than a stuck backend)
 func (l *Policy) stopBackend() bool {
 	log.Printf("[lazy] idle timeout crossed, stopping the backend")
-	if l.promptCache {
+	if l.slotCache {
 		l.cacheSlots("save")
 	}
 	if !command.RunCommand(l.ctx, "lazy-stop", l.stopCmd) {
@@ -242,7 +242,7 @@ func (l *Policy) waitReady() {
 		}
 		if ok {
 			log.Print("[lazy] backend ready")
-			if l.promptCache {
+			if l.slotCache {
 				l.cacheSlots("restore")
 			}
 			l.set(true)
@@ -266,11 +266,11 @@ func (l *Policy) waitReady() {
 func (l *Policy) cacheSlots(action string) {
 	ids, err := l.fetchSlotIDs()
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s skipped (cannot list the backend slots): %v", action, err)
+		log.Printf("[lazy] slot cache %s skipped (cannot list the backend slots): %v", action, err)
 		return
 	}
 	if len(ids) == 0 {
-		log.Printf("[lazy] prompt cache %s skipped: the backend reports no slots", action)
+		log.Printf("[lazy] slot cache %s skipped: the backend reports no slots", action)
 		return
 	}
 	for _, id := range ids {
@@ -327,7 +327,7 @@ func (l *Policy) cacheRequest(action string, id int) {
 	url := fmt.Sprintf("%s/slots/%d?action=%s", l.backend, id, action)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, id, name, err)
+		log.Printf("[lazy] slot cache %s failed (slot %d, %s): %v", action, id, name, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -337,18 +337,18 @@ func (l *Policy) cacheRequest(action string, id int) {
 	client := &http.Client{Timeout: cacheTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): %v", action, id, name, err)
+		log.Printf("[lazy] slot cache %s failed (slot %d, %s): %v", action, id, name, err)
 		return
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if err != nil {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): read response: %v", action, id, name, err)
+		log.Printf("[lazy] slot cache %s failed (slot %d, %s): read response: %v", action, id, name, err)
 		return
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		log.Printf("[lazy] prompt cache %s failed (slot %d, %s): HTTP %d: %s", action, id, name, resp.StatusCode, data)
+		log.Printf("[lazy] slot cache %s failed (slot %d, %s): HTTP %d: %s", action, id, name, resp.StatusCode, data)
 		return
 	}
-	log.Printf("[lazy] prompt cache %s done (slot %d, %s): %s", action, id, name, data)
+	log.Printf("[lazy] slot cache %s done (slot %d, %s): %s", action, id, name, data)
 }

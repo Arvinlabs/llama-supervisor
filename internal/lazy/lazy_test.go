@@ -410,7 +410,7 @@ func TestStartRestoresPromptCacheWhenReady(t *testing.T) {
 	defer cancel()
 	g := &config.LazyGroup{
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
-		PromptCache: true, CacheFile: "my_cache_{id}.bin",
+		SlotCache: true, CacheFile: "my_cache_{id}.bin",
 	}
 	p := New(ctx, backend.URL, g, time.Second, "sekret", health.up, health.set)
 
@@ -469,7 +469,7 @@ func TestStopSavesPromptCacheFirst(t *testing.T) {
 	defer cancel()
 	g := &config.LazyGroup{
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
-		PromptCache: true, // default file template
+		SlotCache: true, // default file template
 	}
 	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
 	p.stopCmd = "true"
@@ -505,7 +505,7 @@ func TestCacheSkippedWhenSlotListFails(t *testing.T) {
 	defer cancel()
 	g := &config.LazyGroup{
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
-		PromptCache: true,
+		SlotCache: true,
 	}
 	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
 	p.stopCmd = "true"

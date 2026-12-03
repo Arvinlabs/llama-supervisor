@@ -45,7 +45,7 @@ lazy:
   # (POST /slots/{id}?action=save) right before the backend is stopped and
   # restored (POST /slots/{id}?action=restore) right after a started backend
   # is ready
-  promptCache: false
+  slotCache: false
   # cache file name template, relative to the backend's --slot-save-path
   # directory: {id} is replaced with the slot id, so every slot's cache lives
   # in its own file; default "slot_{id}.bin"

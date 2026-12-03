@@ -155,8 +155,8 @@ func main() {
 		log.Printf("[config] lazy enabled: idleStop=%ds start=%s", int(config.LazyInterval(cfg).Seconds()), mode)
 		log.Print("[config] lazy start command: " + cfg.Lazy.StartCommand)
 		log.Print("[config] lazy stop command: " + cfg.Lazy.StopCommand)
-		if cfg.Lazy.PromptCache {
-			log.Printf("[config] lazy prompt cache enabled: all slots, file template %s (saved before stop, restored after start)", cfg.Lazy.CacheFileName())
+		if cfg.Lazy.SlotCache {
+			log.Printf("[config] lazy slot cache enabled: all slots, file template %s (saved before stop, restored after start)", cfg.Lazy.CacheFileName())
 		}
 	} else {
 		log.Print("[config] lazy disabled")
