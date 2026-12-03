@@ -55,7 +55,7 @@ type Supervisor struct {
 	localInflight  atomic.Int64       // requests currently being served by the local backend: the background idle policies (restart, lazy stop) do not run their command while any is in flight
 	debug          *debug.Policy      // debug policy (nil when debug is disabled); Tap/TapOutbound dump inbound/outbound requests when the save paths are set
 	errguard       *errguard.Policy   // error guard policy (nil when disabled); runs the command when a tapped backend error message matches a pattern
-	lazy           *lazy.Policy       // lazy lifecycle policy (nil when disabled); starts the backend asynchronously on the first request that finds it down, stops it after the idle timeout
+	lazy           *lazy.Policy       // lazy lifecycle policy (nil when disabled); starts the backend on the first request that finds it down (synchronously by default, the request waits for readiness; asynchronously with lazy.sync false), stops it after the idle timeout
 	anthropic      *anthropic.Handler // Anthropic /v1/messages handler (nil when the anthropic protocol is disabled)
 }
 
@@ -357,12 +357,19 @@ func (p *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.debug.Tap(r) // no-op when debug.savePath is not set
 	}
 	rec := &statusRecorder{ResponseWriter: w}
-	// lazy start: the backend is reported down - kick off the start command
-	// asynchronously. The current request must not wait for the (possibly long)
-	// model load: it goes to the cloud fallback or 502 as usual, and the requests
-	// after the backend is up go local again
+	// lazy start: the backend is reported down - start it. Synchronous
+	// (lazy.sync, the default): the current request waits for the backend to be
+	// truly ready and is then served locally; if the wait gives up (the client
+	// went away, or the backend never became ready) it falls through to the
+	// cloud fallback or a 502 as usual. Asynchronous: the start runs in the
+	// background, the request is not blocked for the (possibly long) model load
+	// and goes to the cloud fallback or 502 immediately
 	if p.lazy != nil && !p.health.up() {
-		p.lazy.StartAsync()
+		if p.lazy.Sync() {
+			p.lazy.StartAndWait(ctx)
+		} else {
+			p.lazy.StartAsync()
+		}
 	}
 	// cloud routing: the router buffers the body (reinstalled either way) and reports
 	// whether the request does not fit the local context window
@@ -433,7 +440,7 @@ func (p *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // StartBackground starts the background checkers:
 // restart checks once per second and runs restart.command when the idle deadline is crossed, periodically repeatable.
 // lazy checks once per second and runs lazy.stopCommand when its idle deadline is crossed (the lazy start is
-// request-driven and runs in the proxy's ServeHTTP path, asynchronously).
+// request-driven and runs in the proxy's ServeHTTP path, synchronously or asynchronously depending on lazy.sync).
 // Neither idle policy runs its command while a request is still being served by the local
 // backend: the command is then deferred to the next tick, so a long generation is never
 // interrupted by a stop/restart triggered by the idle window that expired while the request

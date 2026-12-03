@@ -170,6 +170,140 @@ func TestStartAsyncFailedCommandRetries(t *testing.T) {
 	}
 }
 
+// sync is on by default: an unset lazy.sync means the start waits
+func TestSyncEnabledByDefault(t *testing.T) {
+	health := &healthState{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer backend.Close()
+
+	p := newTestPolicy(t, backend.URL, health)
+	if !p.Sync() {
+		t.Fatal("sync must be on when lazy.sync is unset")
+	}
+}
+
+// lazy.sync: StartAndWait blocks until the start settles (start command +
+// readiness wait) and reports the backend up
+func TestStartAndWaitBlocksUntilReady(t *testing.T) {
+	health := &healthState{} // down
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	p := newTestPolicy(t, backend.URL, health)
+	p.startCmd = "sleep 0.3"
+
+	start := time.Now()
+	if !p.StartAndWait(context.Background()) {
+		t.Fatal("StartAndWait must report the backend up once the start settled")
+	}
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+		t.Fatalf("StartAndWait returned after %s, it must have waited for the start command", elapsed)
+	}
+	if !health.up() {
+		t.Fatal("the health tracker must be marked up")
+	}
+}
+
+// concurrent StartAndWait calls stack only one start: a call that arrives
+// while a settle is in flight joins it instead of running the start command
+// again (unlike StartAsync, whose deduplication is on the command alone)
+func TestStartAndWaitConcurrentCallsJoinOneSettle(t *testing.T) {
+	health := &healthState{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	counter := filepath.Join(t.TempDir(), "count")
+	p := newTestPolicy(t, backend.URL, health)
+	p.startCmd = "sleep 0.3; echo x >> " + counter
+
+	var wg sync.WaitGroup
+	results := make([]bool, 3)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = p.StartAndWait(context.Background())
+		}(i)
+	}
+	wg.Wait()
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("call %d: StartAndWait must report the backend up", i)
+		}
+	}
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("read counter: %v", err)
+	}
+	if n := strings.Count(string(data), "x"); n != 1 {
+		t.Fatalf("start command ran %d times, want 1 (concurrent calls must join one settle)", n)
+	}
+}
+
+// a failed start command reports down (no stuck waiters), and a later request
+// retries the start
+func TestStartAndWaitFailedStartRetries(t *testing.T) {
+	health := &healthState{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	p := newTestPolicy(t, backend.URL, health)
+	p.startCmd = "exit 1"
+
+	if p.StartAndWait(context.Background()) {
+		t.Fatal("StartAndWait must report down after a failed start command")
+	}
+	p.startCmd = "true" // the backend can be started on the retry
+	if !p.StartAndWait(context.Background()) {
+		t.Fatal("the next call must retry the start and report up")
+	}
+}
+
+// a waiting request gives up when its own ctx is canceled (client disconnect);
+// the settle is server-level and keeps running, marking the tracker up later
+func TestStartAndWaitGivesUpOnCanceledCtx(t *testing.T) {
+	health := &healthState{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backend.Close()
+
+	p := newTestPolicy(t, backend.URL, health)
+	p.startCmd = "sleep 0.5"
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		reqCancel()
+	}()
+	if p.StartAndWait(reqCtx) {
+		t.Fatal("StartAndWait must give up when the request ctx is canceled")
+	}
+	waitFor(t, "the health tracker to be marked up", 5*time.Second, health.up)
+}
+
 // the stop is lazy too: nothing happens before the first request (even after a
 // long silence), the first request arms the window, the crossing runs the stop
 // command once, and the timer pauses until the next request

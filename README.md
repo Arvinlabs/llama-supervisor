@@ -93,7 +93,7 @@ The check skips a tick while a request is still being served by the local backen
 
 Lazy backend lifecycle: the backend is started and stopped around the traffic instead of running permanently.
 
-- **Start (request-driven, asynchronous):** a request that finds the backend down (as reported by the health probe) kicks off `lazy.startCommand` in a background goroutine and returns immediately - the current request is *not* blocked for the (possibly long) model load, it goes to the cloud fallback (when the `cloud` down-fallback is enabled) or a 502, and the requests after the backend is up go local again. Concurrent requests stack only one start command; a failed start is retried by the next request. Once the start command has run, the supervisor polls the backend `/health` and marks the tracker up as soon as the backend answers 2xx, so the routing decision does not have to wait for a full health-poll interval.
+- **Start (request-driven):** a request that finds the backend down (as reported by the health probe) runs `lazy.startCommand`. Synchronous (the default, `lazy.sync: true`): the current request **waits** for the start to settle (start command, readiness, prompt cache restore) and is then served by the local backend; if the wait gives up (the client went away, or the backend never became ready) the request goes to the cloud fallback or a 502 as usual. Asynchronous (`lazy.sync: false`): the command runs in a background goroutine and the request is *not* blocked for the (possibly long) model load - it goes to the cloud fallback (when the `cloud` down-fallback is enabled) or a 502, and the requests after the backend is up go local again. In both modes concurrent requests stack only one start (the synchronous ones join the in-flight settle instead of running the command again); a failed start is retried by the next request. Once the start command has run, the supervisor polls the backend `/health` and marks the tracker up as soon as the backend answers 2xx, so the routing decision does not have to wait for a full health-poll interval.
 - **Stop (background, after idle):** an independent background check (once per second), the same lazy timing as `restart`: timing starts only after the first request that is actually served by the local backend, every such request extends the idle window, and once idle for `lazy.interval` seconds `lazy.stopCommand` runs - even without any further request arriving. After a trigger the timing pauses until the next request, so the cycle repeats for every burst of traffic.
 
 Only a request that is actually **served by the local backend** counts as activity (a cloud-routed request triggers the start but does not keep the stop timer alive), exactly as for the `restart` policy. The stop is skipped while a request is still in flight to the local backend (deferred to the next tick), so the backend is never stopped in the middle of a long generation.
@@ -102,8 +102,9 @@ Only a request that is actually **served by the local backend** counts as activi
 |---|---|
 | `lazy.enable` | whether enabled, default `false` |
 | `lazy.interval` | seconds of local idle before the backend is stopped, default `3600` |
-| `lazy.startCommand` | shell command that starts the backend, run asynchronously by the first request that finds the backend down (the request never waits for it) |
+| `lazy.startCommand` | shell command that starts the backend, run by the first request that finds the backend down (synchronously when `sync` is true) |
 | `lazy.stopCommand` | shell command that stops the backend, run when the idle timeout is crossed |
+| `lazy.sync` | whether the request that triggers a start waits for the backend to be ready (start command, readiness wait, prompt cache restore) before being served locally, default `true`; `false` makes the start asynchronous (the request goes to the cloud fallback or a 502 without waiting) |
 
 ### watchdog
 

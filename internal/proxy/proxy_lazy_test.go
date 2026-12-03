@@ -17,6 +17,9 @@ import (
 // lazyTestConfig builds a minimal config with the lazy lifecycle enabled and
 // (un)reachable backend markers as the start/stop commands
 func lazyTestConfig(backend, dir string) (config.Config, string, string) {
+	// sync: false: the tests run against a dead backend (no /health), where a
+	// synchronous start would block the request for the readiness wait
+	async := false
 	cfg := config.Config{
 		Backend: backend,
 		Lazy: &config.LazyGroup{
@@ -24,6 +27,7 @@ func lazyTestConfig(backend, dir string) (config.Config, string, string) {
 			Interval:     1, // seconds
 			StartCommand: "touch " + filepath.Join(dir, "started"),
 			StopCommand:  "touch " + filepath.Join(dir, "stopped"),
+			Sync:         &async,
 		},
 	}
 	return cfg, filepath.Join(dir, "started"), filepath.Join(dir, "stopped")
@@ -171,4 +175,48 @@ func TestLazyStartTriggeredByCloudRoutedRequest(t *testing.T) {
 		t.Fatalf("the cloud-routed request waited %s, it must not be blocked by the lazy start", elapsed)
 	}
 	waitForFile(t, started, 5*time.Second)
+}
+
+// lazy.sync (true by default): the request that finds the backend down waits
+// for the start to settle (start command, readiness) and is then served by
+// the local backend - not by the cloud fallback, not a 502
+func TestLazyStartSyncWaitsForReady(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+
+	dir := t.TempDir()
+	cfg, _, _ := lazyTestConfig(localSrv.URL, dir)
+	sync := true
+	cfg.Lazy.Sync = &sync // the default, set explicitly for clarity
+	cfg.Lazy.StartCommand = "sleep 0.5" // a slow start, like a real model load
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup := New(cfg, ctx)
+	sup.StartBackground(ctx)
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	// force the down verdict (the tracker is optimistic until the first poll)
+	sup.health.set(false)
+
+	start := time.Now()
+	resp, err := http.Post(srv.URL+completionsPath, "application/json",
+		bytes.NewBufferString(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (served locally after the synchronous wait)", resp.StatusCode)
+	}
+	if local.hit(completionsPath) != 1 {
+		t.Fatalf("local hits = %d, want 1 (the request must be served by the local backend)", local.hit(completionsPath))
+	}
+	if elapsed < 300*time.Millisecond {
+		t.Fatalf("the request returned after %s, it must have waited for the start to settle", elapsed)
+	}
 }

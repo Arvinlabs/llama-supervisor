@@ -148,8 +148,11 @@ func main() {
 		log.Print("[config] debug disabled")
 	}
 	if cfg.Lazy.Enabled() {
-		log.Printf("[config] lazy enabled: idleStop=%ds (start is asynchronous, triggered by the first request that finds the backend down)",
-			int(config.LazyInterval(cfg).Seconds()))
+		mode := "asynchronous (the request is not blocked by the start)"
+		if cfg.Lazy.SyncEnabled() {
+			mode = "synchronous (the request that triggers a start waits for the backend to be ready)"
+		}
+		log.Printf("[config] lazy enabled: idleStop=%ds start=%s", int(config.LazyInterval(cfg).Seconds()), mode)
 		log.Print("[config] lazy start command: " + cfg.Lazy.StartCommand)
 		log.Print("[config] lazy stop command: " + cfg.Lazy.StopCommand)
 		if cfg.Lazy.PromptCache {

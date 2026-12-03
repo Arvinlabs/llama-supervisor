@@ -1,7 +1,8 @@
 // Package lazy implements the lazy backend lifecycle: the backend is started
-// asynchronously by the first request that finds it down (the request itself is
-// never blocked for the model load - it goes to the cloud fallback or a 502),
-// and it is stopped when it has been idle for the configured time
+// by the first request that finds it down - synchronously (the request waits
+// for the backend to be ready and is then served locally, the default) or
+// asynchronously (the request goes to the cloud fallback or a 502) - and it is
+// stopped when it has been idle for the configured time
 package lazy
 
 import (
@@ -50,9 +51,15 @@ type Policy struct {
 	promptCache bool
 	cacheFile   string // file name template, {id} = the slot id
 	apiKey      string // global backend API key (not sent when empty)
+	syncStart   bool   // a request that triggers a start waits for the backend to be ready (lazy.sync)
 
 	mu       sync.Mutex
 	starting bool // a start command is in flight: concurrent requests do not stack start commands
+	// settled is non-nil while a start is in flight (start command, readiness
+	// wait, prompt-cache restore); it is closed by startBackend when the
+	// settle finishes, so the synchronous waiters (StartAndWait) wake up exactly
+	// once per settle
+	settled chan struct{}
 
 	// settling (atomic int) is true while a start is being settled (the
 	// readiness wait and the prompt-cache restore): the supervisor's health
@@ -68,6 +75,12 @@ func (l *Policy) SettleActive() bool {
 	return atomic.LoadInt32(&l.settling) == 1
 }
 
+// Sync reports whether a request that triggers a start waits for the backend
+// to be ready (lazy.sync, default true)
+func (l *Policy) Sync() bool {
+	return l.syncStart
+}
+
 // New creates the policy; interval is the idle-stop threshold, up/set are the
 // supervisor's health state accessors, apiKey is the global backend API key
 func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, set func(bool)) *Policy {
@@ -81,6 +94,7 @@ func New(ctx context.Context, backend string, g *config.LazyGroup, interval time
 		promptCache: g.PromptCache,
 		cacheFile:   g.CacheFileName(),
 		apiKey:      apiKey,
+		syncStart:   g.SyncEnabled(),
 	}
 	l.tracker = idle.NewLazy(interval, func(ctx context.Context) bool {
 		return l.stopBackend()
@@ -121,6 +135,38 @@ func (l *Policy) StartAsync() bool {
 	return true
 }
 
+// StartAndWait is the lazy.sync=true path: it starts the backend (when the
+// tracker reports it down) and waits for the settle to finish (start command,
+// readiness wait, prompt-cache restore), reporting whether the backend is up.
+// Concurrent calls stack only one start: a call that arrives while a settle is
+// in flight simply joins it (unlike StartAsync, whose deduplication is on the
+// start command alone). The wait does not follow the user request ctx for the
+// start itself (the settle is server-level), but the waiting request gives up
+// when its own ctx is done (client disconnect) - the settle keeps running in
+// the background either way. A failed start or a readiness wait that gave up
+// reports down, and the next request retries
+func (l *Policy) StartAndWait(ctx context.Context) bool {
+	l.mu.Lock()
+	if l.up() {
+		l.mu.Unlock()
+		return true
+	}
+	if l.settled == nil {
+		l.settled = make(chan struct{})
+		log.Print("[lazy] backend down, starting it synchronously (the current request waits for it to be ready)")
+		go l.startBackend()
+	}
+	ch := l.settled
+	l.mu.Unlock()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		log.Print("[lazy] the waiting request gave up, the start keeps settling in the background")
+		return false
+	}
+	return l.up()
+}
+
 // stopBackend runs the stop command (from the background ticker, off the
 // request path) and marks the backend down as soon as it has run. When the
 // prompt cache is enabled the slot's cache is saved (the backend must still be
@@ -154,9 +200,22 @@ func (l *Policy) startBackend() {
 	l.mu.Unlock()
 	if !success {
 		log.Print("[lazy] start command did not succeed; a later request will retry")
+		l.finishSettle()
 		return
 	}
 	l.waitReady()
+	l.finishSettle()
+}
+
+// finishSettle wakes the synchronous waiters (StartAndWait) that joined this
+// settle and clears the channel, so the next down request starts a fresh one
+func (l *Policy) finishSettle() {
+	l.mu.Lock()
+	if l.settled != nil {
+		close(l.settled)
+		l.settled = nil
+	}
+	l.mu.Unlock()
 }
 
 // waitReady polls the backend /health every 0.5s until the service is truly

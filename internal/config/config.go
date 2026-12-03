@@ -145,10 +145,27 @@ type LazyGroup struct {
 	// --slot-save-path directory: {id} is replaced with the slot id, so every slot's
 	// cache lives in its own file; empty (default) means "slot_{id}.bin"
 	CacheFile string `yaml:"cacheFile"`
+	// Sync when true (default) the request that finds the backend down waits
+	// synchronously for the start to settle (start command, readiness, prompt
+	// cache restore) and is then served locally; when false the start runs in the
+	// background and the current request is not blocked (cloud fallback or 502).
+	// A pointer so the "unset" (default true) and "explicit false" states are
+	// distinguishable
+	Sync *bool `yaml:"sync"`
 }
 
 func (g *LazyGroup) Enabled() bool {
 	return g != nil && g.Enable
+}
+
+// SyncEnabled reports whether the request that triggers a start waits for the
+// backend to be ready (lazy.sync, default true; only an explicit false makes
+// the start asynchronous)
+func (g *LazyGroup) SyncEnabled() bool {
+	if g == nil || g.Sync == nil {
+		return true
+	}
+	return *g.Sync
 }
 
 // CacheFileName returns the group's effective prompt cache file name template
