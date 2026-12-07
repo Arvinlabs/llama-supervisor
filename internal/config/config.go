@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/Arvinlabs/llama-supervisor/internal/schedule"
 )
 
 const defaultInterval = 600 * time.Second
@@ -152,6 +154,13 @@ type LazyGroup struct {
 	// A pointer so the "unset" (default true) and "explicit false" states are
 	// distinguishable
 	Sync *bool `yaml:"sync"`
+	// ActiveDays restricts when the lazy lifecycle is active: a day-of-week spec
+	// ("mon-sat", "1-6", "mon,wed,fri"; 0 and 7 are Sunday, 1 is Monday ... 6 is
+	// Saturday). Empty (default) means active every day. On an inactive day the
+	// request-driven start is skipped (the idle stop keeps working)
+	ActiveDays string `yaml:"activeDays"`
+	// activeDays is the parsed ActiveDays (set by LoadConfig); nil means every day
+	activeDays *schedule.Schedule
 }
 
 func (g *LazyGroup) Enabled() bool {
@@ -175,6 +184,21 @@ func (g *LazyGroup) CacheFileName() string {
 		return g.CacheFile
 	}
 	return "slot_{id}.bin"
+}
+
+// ActiveDaysSchedule returns the group's parsed active-days schedule (nil =
+// active every day); it is set by LoadConfig
+func (g *LazyGroup) ActiveDaysSchedule() *schedule.Schedule {
+	if g == nil {
+		return nil
+	}
+	return g.activeDays
+}
+
+// StartupSchedule returns the parsed startupCommandActiveDays schedule (nil =
+// runs every day); it is set by LoadConfig
+func StartupSchedule(cfg Config) *schedule.Schedule {
+	return cfg.startupDays
 }
 
 // EffectiveCooldown returns the error guard's effective cooldown: the configured
@@ -335,19 +359,25 @@ type Config struct {
 	// HealthInterval seconds between liveness polls of the backend's TCP port.
 	// The state drives the /stats page's start/stop buttons and, when the cloud
 	// fallback is enabled, the routing decision. Default 120
-	HealthInterval int             `yaml:"healthInterval"`
-	ApiKey         string          `yaml:"apiKey"` // global backend API key, sent as Bearer <key> on probe and /slots sampling requests; not used by normal proxying
-	StartupCommand string          `yaml:"startupCommand"`
-	Restart        *RestartGroup   `yaml:"restart"`
-	Probe          *ProbeGroup     `yaml:"probe"`
-	Watchdog       *WatchdogGroup  `yaml:"watchdog"`
-	Request        *RequestGroup   `yaml:"request"`
-	Cloud          *CloudGroup     `yaml:"cloud"`
-	Anthropic      *AnthropicGroup `yaml:"anthropic"`
-	Stats          *StatsGroup     `yaml:"stats"`
-	Debug          *DebugGroup     `yaml:"debug"`
-	ErrGuard       *ErrGuardGroup  `yaml:"errguard"`
-	Lazy           *LazyGroup      `yaml:"lazy"`
+	HealthInterval int    `yaml:"healthInterval"`
+	ApiKey         string `yaml:"apiKey"` // global backend API key, sent as Bearer <key> on probe and /slots sampling requests; not used by normal proxying
+	StartupCommand string `yaml:"startupCommand"`
+	// StartupCommandActiveDays restricts when startupCommand runs: a day-of-week
+	// spec ("mon-sat", "1-6", "mon,wed,fri"; 0 and 7 are Sunday, 1 is Monday ...
+	// 6 is Saturday). Empty (default) means it runs every day
+	StartupCommandActiveDays string `yaml:"startupCommandActiveDays"`
+	// startupDays is the parsed StartupCommandActiveDays (set by LoadConfig)
+	startupDays *schedule.Schedule
+	Restart     *RestartGroup   `yaml:"restart"`
+	Probe       *ProbeGroup     `yaml:"probe"`
+	Watchdog    *WatchdogGroup  `yaml:"watchdog"`
+	Request     *RequestGroup   `yaml:"request"`
+	Cloud       *CloudGroup     `yaml:"cloud"`
+	Anthropic   *AnthropicGroup `yaml:"anthropic"`
+	Stats       *StatsGroup     `yaml:"stats"`
+	Debug       *DebugGroup     `yaml:"debug"`
+	ErrGuard    *ErrGuardGroup  `yaml:"errguard"`
+	Lazy        *LazyGroup      `yaml:"lazy"`
 }
 
 // RestartInterval returns the restart group's idle threshold (configured in seconds)
@@ -455,6 +485,18 @@ func LoadConfig(path string) (Config, error) {
 		default:
 			return cfg, fmt.Errorf("cloud tokenizer %q: must be \"backend\" or \"tiktoken\"", cfg.Cloud.Tokenizer)
 		}
+	}
+	sched, err := schedule.Parse(cfg.StartupCommandActiveDays)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.startupDays = sched
+	if cfg.Lazy != nil && cfg.Lazy.ActiveDays != "" {
+		sched, err := schedule.Parse(cfg.Lazy.ActiveDays)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Lazy.activeDays = sched
 	}
 	if cfg.Lazy != nil && cfg.Lazy.Enable {
 		if cfg.Lazy.StartCommand == "" || cfg.Lazy.StopCommand == "" {

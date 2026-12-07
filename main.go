@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
@@ -153,6 +154,9 @@ func main() {
 			mode = "synchronous (the request that triggers a start waits for the backend to be ready)"
 		}
 		log.Printf("[config] lazy enabled: idleStop=%ds start=%s", int(config.LazyInterval(cfg).Seconds()), mode)
+		if cfg.Lazy.ActiveDays != "" {
+			log.Printf("[config] lazy active days: %s (%s)", cfg.Lazy.ActiveDays, cfg.Lazy.ActiveDaysSchedule())
+		}
 		log.Print("[config] lazy start command: " + cfg.Lazy.StartCommand)
 		log.Print("[config] lazy stop command: " + cfg.Lazy.StopCommand)
 		if cfg.Lazy.SlotCache {
@@ -175,9 +179,15 @@ func main() {
 		log.Print("[config] errguard disabled")
 	}
 
-	// startup command
+	// startup command (restricted to the configured weekdays by
+	// startupCommandActiveDays, when set)
 	if cfg.StartupCommand != "" {
-		command.RunCommand(ctx, "startup", cfg.StartupCommand)
+		if sched := config.StartupSchedule(cfg); sched != nil && !sched.Active(time.Now()) {
+			log.Printf("[config] startup command skipped: today (%s) is not in startupCommandActiveDays %q (active: %s)",
+				time.Now().Format("Monday"), sched.Spec(), sched)
+		} else {
+			command.RunCommand(ctx, "startup", cfg.StartupCommand)
+		}
 	}
 
 	// create the supervisor and start the background checkers

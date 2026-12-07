@@ -16,6 +16,12 @@ apiKey: ""
 
 # startup command
 startupCommand: "sudo /usr/bin/supervisorctl start llama"
+# restrict the weekdays startupCommand runs on: a day-of-week list
+# ("mon-sat", "1-6", "mon,wed,fri"). Day names: mon tue wed thu fri sat sun
+# (case-insensitive, full names like "saturday" also work); day numbers: 0 and
+# 7 are Sunday, 1 is Monday ... 6 is Saturday, so Saturday alone is "sat" or
+# "6". Empty (default) runs every day
+startupCommandActiveDays: ""
 
 # ===== lazy lifecycle config: enabled when enable is true =====
 # the supervisor manages the backend lifecycle around the traffic: a request that
@@ -29,6 +35,15 @@ lazy:
   enable: false
   # seconds of local idle before the backend is stopped, default 3600
   interval: 3600
+  # restrict the weekdays the lazy lifecycle is active on: a day-of-week list
+  # ("mon-sat", "1-6", "mon,wed,fri"). Day names: mon tue wed thu fri sat sun
+  # (case-insensitive, full names like "saturday" also work); day numbers: 0
+  # and 7 are Sunday, 1 is Monday ... 6 is Saturday, so Saturday alone is
+  # "sat" or "6". Empty (default) is active every day. On an inactive day a
+  # request that finds the backend down does not start it (it goes to the
+  # cloud fallback or a 502); the idle stop keeps working, so an inactive day
+  # ends with the backend stopped
+  activeDays: ""
   # shell command that starts the backend, run by the first request that finds
   # the backend down (synchronously when sync is true, the default)
   startCommand: "sudo /usr/bin/supervisorctl start llama"

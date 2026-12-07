@@ -44,6 +44,7 @@ cp config.yaml.example config.yaml
 | `healthInterval` | seconds between liveness polls of the backend's TCP port (independent of stats); the state drives the `/stats` page's start/stop buttons and the cloud down-fallback, default `120` |
 | `apiKey` | global backend API key, sent as `Bearer <key>` on probe, `/slots` sampling, cloud context-window detection and `/tokenize` estimation requests; when `request.virtualKeys` is enabled it also re-signs accepted proxied requests, default empty. On a key-protected backend the `cloud` sub-features (n_ctx detection, exact token counting) need it |
 | `startupCommand` | shell command run synchronously at startup |
+| `startupCommandActiveDays` | restricts the weekdays `startupCommand` runs on: a day-of-week list (`mon-sat`, `1-6`, `mon,wed,fri`; 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday); empty (default) runs every day |
 | `probe` | probe config object, enabled with `enable: true`, see below |
 | `restart` | restart config object, enabled with `enable: true`, see below |
 | `lazy` | lazy lifecycle config object, enabled with `enable: true`, see below |
@@ -102,6 +103,7 @@ Only a request that is actually **served by the local backend** counts as activi
 |---|---|
 | `lazy.enable` | whether enabled, default `false` |
 | `lazy.interval` | seconds of local idle before the backend is stopped, default `3600` |
+| `lazy.activeDays` | restricts the weekdays the lazy lifecycle is active on: a day-of-week list (`mon-sat`, `1-6`, `mon,wed,fri`; 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday); empty (default) is active every day. On an inactive day the request-driven start is skipped (the request goes to the cloud fallback or a 502); the idle stop keeps working, so an inactive day ends with the backend stopped |
 | `lazy.startCommand` | shell command that starts the backend, run by the first request that finds the backend down (synchronously when `sync` is true) |
 | `lazy.stopCommand` | shell command that stops the backend, run when the idle timeout is crossed |
 | `lazy.sync` | whether the request that triggers a start waits for the backend to be ready (start command, readiness wait, prompt cache restore) before being served locally, default `true`; `false` makes the start asynchronous (the request goes to the cloud fallback or a 502 without waiting) |

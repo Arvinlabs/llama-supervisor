@@ -22,6 +22,7 @@ import (
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
 	"github.com/Arvinlabs/llama-supervisor/internal/idle"
+	"github.com/Arvinlabs/llama-supervisor/internal/schedule"
 )
 
 // readyWaitTimeout bounds the readiness wait after a start: a very slow model
@@ -52,6 +53,11 @@ type Policy struct {
 	cacheFile string // file name template, {id} = the slot id
 	apiKey    string // global backend API key (not sent when empty)
 	syncStart bool   // a request that triggers a start waits for the backend to be ready (lazy.sync)
+	// sched restricts the lazy lifecycle to certain weekdays (lazy.activeDays);
+	// nil means active every day. On an inactive day the request-driven start is
+	// skipped (the idle stop keeps working, so an inactive day ends with the
+	// backend stopped)
+	sched *schedule.Schedule
 
 	mu       sync.Mutex
 	starting bool // a start command is in flight: concurrent requests do not stack start commands
@@ -81,6 +87,12 @@ func (l *Policy) Sync() bool {
 	return l.syncStart
 }
 
+// schedActive reports whether the lazy lifecycle is active today
+// (lazy.activeDays); a nil schedule is active every day
+func (l *Policy) schedActive() bool {
+	return l.sched.Active(time.Now())
+}
+
 // New creates the policy; interval is the idle-stop threshold, up/set are the
 // supervisor's health state accessors, apiKey is the global backend API key
 func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, set func(bool)) *Policy {
@@ -95,6 +107,7 @@ func New(ctx context.Context, backend string, g *config.LazyGroup, interval time
 		cacheFile: g.CacheFileName(),
 		apiKey:    apiKey,
 		syncStart: g.SyncEnabled(),
+		sched:     g.ActiveDaysSchedule(),
 	}
 	l.tracker = idle.NewLazy(interval, func(ctx context.Context) bool {
 		return l.stopBackend()
@@ -124,6 +137,9 @@ func (l *Policy) ConsumeIdle() bool {
 // the flag is held only while the command itself is running (not during the
 // readiness wait, so a request after the command finished can always retry)
 func (l *Policy) StartAsync() bool {
+	if !l.schedActive() {
+		return false
+	}
 	l.mu.Lock()
 	if l.up() || l.starting {
 		l.mu.Unlock()
@@ -150,6 +166,10 @@ func (l *Policy) StartAndWait(ctx context.Context) bool {
 	if l.up() {
 		l.mu.Unlock()
 		return true
+	}
+	if !l.schedActive() {
+		l.mu.Unlock()
+		return false
 	}
 	if l.settled == nil {
 		l.settled = make(chan struct{})
