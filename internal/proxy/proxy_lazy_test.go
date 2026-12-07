@@ -194,12 +194,24 @@ func TestLazyStartSyncWaitsForReady(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sup := New(cfg, ctx)
+	// force down BEFORE starting the poller: its immediate first check dials the
+	// (reachable) port and flips the state up, and that flip is observable - once
+	// it happened the check is done, and a second forced-down state below cannot
+	// be undone until the next tick (120s away). Setting down after StartBackground
+	// would race the first check and intermittently lose (the check flipping the
+	// state back up, so the request would skip the lazy start entirely)
+	sup.health.set(false)
 	sup.StartBackground(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for !sup.health.up() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sup.health.up() {
+		t.Fatal("the health poller did not settle the state")
+	}
+	sup.health.set(false)
 	srv := httptest.NewServer(sup)
 	defer srv.Close()
-
-	// force the down verdict (the tracker is optimistic until the first poll)
-	sup.health.set(false)
 
 	start := time.Now()
 	resp, err := http.Post(srv.URL+completionsPath, "application/json",
