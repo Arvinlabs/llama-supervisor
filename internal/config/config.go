@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -251,6 +252,41 @@ func (g *AnthropicGroup) Enabled() bool {
 	return g != nil && g.Enable
 }
 
+// ThinkingRule is one thinking-level rewrite rule: when the backend's model
+// path (the model_path field of GET /props) matches Model (a Go regular
+// expression), the request's thinking-level field is rewritten: when the
+// field's value is a key of Mapping, the value is replaced with the mapped
+// value; a request without the field or with a value outside Mapping passes
+// through untouched
+type ThinkingRule struct {
+	// Model regular expression matched against the backend's model_path;
+	// the first matching rule wins
+	Model string `yaml:"model"`
+	// Field the request field carrying the thinking level, default
+	// "reasoning_effort" (a dotted path is allowed, e.g.
+	// "chat_template_kwargs.thinking")
+	Field string `yaml:"field"`
+	// Mapping the original thinking level value -> the value written to the
+	// request when the rule matches (the YAML value keeps its JSON type:
+	// string, number or boolean)
+	Mapping map[string]any `yaml:"mapping"`
+}
+
+// ThinkingGroup thinking-level rewrite config; Enable true means enabled. The
+// supervisor preloads the backend's model (GET /props model_path) at startup
+// and re-checks it every 5 minutes (the model changes across backend restarts):
+// per outbound /v1/chat/completions request, the first rule whose model
+// regular expression matches the backend model_path applies its mapping to the
+// request's thinking-level field
+type ThinkingGroup struct {
+	Enable bool           `yaml:"enable"`
+	Rules  []ThinkingRule `yaml:"rules"`
+}
+
+func (g *ThinkingGroup) Enabled() bool {
+	return g != nil && g.Enable
+}
+
 // CloudGroup cloud routing config; Enable true (and BaseURL and APIKey set)
 // means enabled. When the estimated size of a /v1/chat/completions request
 // exceeds the local model's context window, that request is routed to the
@@ -372,6 +408,7 @@ type Config struct {
 	Probe       *ProbeGroup     `yaml:"probe"`
 	Watchdog    *WatchdogGroup  `yaml:"watchdog"`
 	Request     *RequestGroup   `yaml:"request"`
+	Thinking    *ThinkingGroup  `yaml:"thinking"`
 	Cloud       *CloudGroup     `yaml:"cloud"`
 	Anthropic   *AnthropicGroup `yaml:"anthropic"`
 	Stats       *StatsGroup     `yaml:"stats"`
@@ -497,6 +534,23 @@ func LoadConfig(path string) (Config, error) {
 			return cfg, err
 		}
 		cfg.Lazy.activeDays = sched
+	}
+	if cfg.Thinking != nil && cfg.Thinking.Enable {
+		if len(cfg.Thinking.Rules) == 0 {
+			return cfg, fmt.Errorf("thinking enabled but no rules configured")
+		}
+		for i := range cfg.Thinking.Rules {
+			r := &cfg.Thinking.Rules[i]
+			if r.Model == "" {
+				return cfg, fmt.Errorf("thinking rules[%d].model missing", i)
+			}
+			if _, err := regexp.Compile(r.Model); err != nil {
+				return cfg, fmt.Errorf("thinking rules[%d].model %q: %w", i, r.Model, err)
+			}
+			if len(r.Mapping) == 0 {
+				return cfg, fmt.Errorf("thinking rules[%d].mapping empty", i)
+			}
+		}
 	}
 	if cfg.Lazy != nil && cfg.Lazy.Enable {
 		if cfg.Lazy.StartCommand == "" || cfg.Lazy.StopCommand == "" {

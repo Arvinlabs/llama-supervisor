@@ -101,6 +101,18 @@ func main() {
 	} else {
 		log.Print("[config] request disabled")
 	}
+	if cfg.Thinking.Enabled() {
+		log.Printf("[config] thinking enabled: %d rule(s); preloads the backend model (GET /props model_path) and rewrites the thinking level field per model", len(cfg.Thinking.Rules))
+		for _, r := range cfg.Thinking.Rules {
+			field := r.Field
+			if field == "" {
+				field = "reasoning_effort"
+			}
+			log.Printf("[config] thinking rule: model=%q field=%s mapping=%v", r.Model, field, r.Mapping)
+		}
+	} else {
+		log.Print("[config] thinking disabled")
+	}
 	if cfg.Anthropic.Enabled() {
 		log.Print("[config] anthropic enabled: /v1/messages proxied via the OpenAI pipeline")
 	} else {

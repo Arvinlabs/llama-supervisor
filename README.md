@@ -51,6 +51,7 @@ cp config.yaml.example config.yaml
 | `watchdog` | watchdog config object, enabled with `enable: true`, see below |
 | `errguard` | backend error guard config object, enabled with `enable: true`, see below |
 | `request` | request policy config object, see below |
+| `thinking` | thinking-level rewrite config object, enabled with `enable: true`, see below |
 | `cloud` | cloud routing config object, enabled with `enable: true`, see below |
 | `stats` | stats policy config object, see below |
 | `debug` | debug config object, see below |
@@ -181,6 +182,19 @@ Request policy with two independent sub-features (each only takes effect when `r
 | `request.enable` | whether the request policy is enabled, default `false`; sub-features only take effect when it is true |
 | `request.virtualKeys` | virtual API key list, default empty (sub-feature off). When non-empty, proxied requests must carry one of the keys; missing or unknown keys are rejected with an OpenAI-format 401 error. Accepted requests are re-signed with the global `apiKey`, which never sees the virtual keys |
 | `request.prefixCache` | prefix cache, default `false`. When enabled, `/v1/chat/completions` request bodies are normalized before proxying: only the top-level `tools` list is touched — sorted by tool name (`function.name` / `custom.name` per the OpenAI spec, canonical-byte tiebreak), and every element is re-encoded in canonical form (object keys sorted at all levels, numbers in shortest form `1.0` -> `1`, no HTML escaping), so semantically identical tools lists in any key order / number literal / whitespace yield one canonical array; every byte outside the tools array is passed through exactly as the client sent it. A tools array with invalid UTF-8 is passed through unchanged |
+
+### thinking
+
+Thinking-level rewrite per the backend model actually loaded:
+
+- The backend's model path (`GET /props`, the `model_path` field, sent with the global `apiKey`) is fetched lazily on the first request and cached for 5 minutes, so a backend restart with a different model is picked up. A failed fetch leaves that request unrewritten and the next request retries (a stale cached value is kept when one exists).
+- Per outbound `/v1/chat/completions` request, the first rule whose `model` regular expression (Go regexp) matches the backend `model_path` applies its `mapping` to the request's thinking-level field (`field`, default `reasoning_effort`; a dotted path like `chat_template_kwargs.thinking` also works): when the field's value is a mapping key the value is replaced with the mapped value (string, number or boolean), otherwise — no field, unmapped value, no matching rule, or an unknown backend model — the request passes through byte-identical.
+- Cloud-routed requests are never rewritten (the cloud model has its own levels).
+
+| Field | Description |
+|---|---|
+| `thinking.enable` | whether enabled, default `false` |
+| `thinking.rules` | list of rules; the first whose `model` matches the backend `model_path` wins. Each rule: `model` (regexp, required), `field` (the request field to rewrite, default `reasoning_effort`), `mapping` (original level value -> the value written into the request; required non-empty) |
 
 ### cloud
 

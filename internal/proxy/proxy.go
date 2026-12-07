@@ -24,14 +24,15 @@ import (
 	"github.com/Arvinlabs/llama-supervisor/internal/request"
 	"github.com/Arvinlabs/llama-supervisor/internal/restart"
 	"github.com/Arvinlabs/llama-supervisor/internal/stats"
+	"github.com/Arvinlabs/llama-supervisor/internal/thinking"
 	"github.com/Arvinlabs/llama-supervisor/internal/watchdog"
 )
 
 // Supervisor is the reverse proxy with idle restart and probe logic attached
 type Supervisor struct {
-	proxy       *httputil.ReverseProxy
-	backendURL  string
-	backendAddr string // backend host:port (validated at startup, must carry an explicit port); guarded by backendAddrMu: the health poll reads it on every tick
+	proxy         *httputil.ReverseProxy
+	backendURL    string
+	backendAddr   string // backend host:port (validated at startup, must carry an explicit port); guarded by backendAddrMu: the health poll reads it on every tick
 	backendAddrMu sync.RWMutex
 
 	cloudRoute *cloudRouter           // cloud router (nil when the cloud is disabled)
@@ -57,6 +58,7 @@ type Supervisor struct {
 	errguard       *errguard.Policy   // error guard policy (nil when disabled); runs the command when a tapped backend error message matches a pattern
 	lazy           *lazy.Policy       // lazy lifecycle policy (nil when disabled); starts the backend on the first request that finds it down (synchronously by default, the request waits for readiness; asynchronously with lazy.sync false), stops it after the idle timeout
 	anthropic      *anthropic.Handler // Anthropic /v1/messages handler (nil when the anthropic protocol is disabled)
+	thinking       *thinking.Policy   // thinking-level rewrite policy (nil when disabled); rewrites the reasoning_effort field of local chat completions per the backend model
 }
 
 // New creates the reverse proxy to the backend; ctx is the server-level ctx (probes do not follow user requests)
@@ -75,6 +77,16 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	}
 	if cfg.Request.Enabled() {
 		p.request = request.New(cfg.Request, cfg.ApiKey)
+	}
+	// thinking-level rewrite: the backend model (GET /props model_path) is
+	// fetched lazily on the first request and cached (a failed fetch leaves the
+	// request unrewritten; the next request retries)
+	if cfg.Thinking.Enabled() {
+		tp, terr := thinking.New(cfg.Backend, cfg.ApiKey, cfg.Thinking.Rules)
+		if terr != nil {
+			log.Fatalf("thinking: %v", terr)
+		}
+		p.thinking = tp
 	}
 	// the backend liveness tracker (independent of stats): it starts optimistic
 	// (up) so that the first poll cannot storm requests to the cloud before
@@ -96,6 +108,9 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 			pr.SetURL(backend)
 			if p.request != nil {
 				p.request.ModifyRequest(pr.Out)
+			}
+			if p.thinking != nil {
+				p.thinking.Rewrite(pr.Out)
 			}
 			if p.observe {
 				injectUsage(pr.Out)
@@ -211,8 +226,8 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	if cfg.Lazy.Enabled() {
 		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), cfg.ApiKey, p.health.up, p.health.set)
 	}
-	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil {
-		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard and lazy all disabled, proxying only")
+	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil && p.thinking == nil {
+		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard, lazy and thinking all disabled, proxying only")
 	}
 	return p
 }

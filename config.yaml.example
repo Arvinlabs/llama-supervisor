@@ -217,6 +217,36 @@ request:
   # canonical byte form and the backend prefix cache hits
   prefixCache: true
 
+# ===== thinking-level rewrite config: enabled when enable is true =====
+# the supervisor lazily fetches the backend's model (GET /props model_path,
+# with the global apiKey) on the first request and caches it for 5 minutes (the
+# model changes across backend restarts); a failed fetch leaves that request
+# unrewritten and the next request retries. Per outbound
+# /v1/chat/completions request the first
+# rule whose model regular expression (Go regexp) matches the backend model path
+# applies its mapping: when the request's thinking-level field carries a value
+# that is a mapping key, the value is replaced with the mapped value; a request
+# without the field, with a value outside the mapping, or when no rule matches
+# the backend model passes through untouched. Cloud-routed requests are never
+# rewritten (the cloud model has its own levels)
+thinking:
+  enable: false
+  rules:
+    # the rule applies when this regular expression matches the backend's
+    # model_path (GET /props)
+    - model: "qwen3\\.8"
+      # the request field carrying the thinking level; default
+      # "reasoning_effort" (a dotted path also works, e.g.
+      # "chat_template_kwargs.thinking")
+      field: "reasoning_effort"
+      # original level value -> the value written into the request (the value
+      # keeps its YAML/JSON type: string, number or boolean); levels not
+      # listed here pass through unchanged
+      mapping:
+        low: "minimal"
+        medium: "medium"
+        high: "high"
+
 # ===== cloud routing config: enabled when enable is true =====
 # when the estimated size of a /v1/chat/completions request exceeds the local model's
 # context window (n_ctx), that request is routed to the configured OpenAI-compatible
