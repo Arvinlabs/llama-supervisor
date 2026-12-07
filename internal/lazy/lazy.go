@@ -54,9 +54,8 @@ type Policy struct {
 	apiKey    string // global backend API key (not sent when empty)
 	syncStart bool   // a request that triggers a start waits for the backend to be ready (lazy.sync)
 	// sched restricts the lazy lifecycle to certain weekdays (lazy.activeDays);
-	// nil means active every day. On an inactive day the request-driven start is
-	// skipped (the idle stop keeps working, so an inactive day ends with the
-	// backend stopped)
+	// nil means active every day. On an inactive day both the request-driven
+	// start and the idle stop are skipped
 	sched *schedule.Schedule
 
 	mu       sync.Mutex
@@ -188,11 +187,16 @@ func (l *Policy) StartAndWait(ctx context.Context) bool {
 }
 
 // stopBackend runs the stop command (from the background ticker, off the
-// request path) and marks the backend down as soon as it has run. When the
-// prompt cache is enabled the slot's cache is saved (the backend must still be
-// up for that) before the stop command runs; a save failure only logs - the
-// backend is stopped anyway (a lost cache is better than a stuck backend)
+// request path) and marks the backend down as soon as it has run. On an
+// inactive day (lazy.activeDays) the stop is skipped, mirroring the start
+// gate. When the prompt cache is enabled the slot's cache is saved (the
+// backend must still be up for that) before the stop command runs; a save
+// failure only logs - the backend is stopped anyway (a lost cache is better
+// than a stuck backend)
 func (l *Policy) stopBackend() bool {
+	if l.sched != nil && !l.sched.Active(time.Now()) {
+		return false
+	}
 	log.Printf("[lazy] idle timeout crossed, stopping the backend")
 	if l.slotCache {
 		l.cacheSlots("save")

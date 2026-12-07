@@ -455,7 +455,8 @@ func (p *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // StartBackground starts the background checkers:
 // restart checks once per second and runs restart.command when the idle deadline is crossed, periodically repeatable.
 // lazy checks once per second and runs lazy.stopCommand when its idle deadline is crossed (the lazy start is
-// request-driven and runs in the proxy's ServeHTTP path, synchronously or asynchronously depending on lazy.sync).
+// request-driven and runs in the proxy's ServeHTTP path, synchronously or asynchronously depending on lazy.sync;
+// on an inactive day both the start and the stop are skipped, per lazy.activeDays).
 // Neither idle policy runs its command while a request is still being served by the local
 // backend: the command is then deferred to the next tick, so a long generation is never
 // interrupted by a stop/restart triggered by the idle window that expired while the request

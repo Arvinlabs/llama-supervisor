@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
+	"github.com/Arvinlabs/llama-supervisor/internal/schedule"
 )
 
 // healthState is a mutable stand-in for the supervisor's backend liveness tracker
@@ -369,6 +370,37 @@ func TestConsumeIdleRearmsAfterNextRequest(t *testing.T) {
 	p.tracker.ForceDue()
 	if !p.ConsumeIdle() {
 		t.Fatal("after a new request the next crossing must trigger again")
+	}
+}
+
+// dayNameAfterToday returns the name of a weekday that is never today
+func dayNameAfterToday() string {
+	names := [...]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
+	return names[(int(time.Now().Weekday())+1)%7]
+}
+
+// the stop is gated by active days too: on an inactive day the crossed idle
+// window does not run the stop command (the backend is left as it is)
+func TestStopSkippedOnInactiveDay(t *testing.T) {
+	health := &healthState{alive: true}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer backend.Close()
+
+	marker := filepath.Join(t.TempDir(), "stopped")
+	p := newTestPolicy(t, backend.URL, health)
+	p.stopCmd = "touch " + marker
+	p.sched, _ = schedule.Parse(dayNameAfterToday()) // today is not active
+
+	p.OnHTTPRequest()
+	p.tracker.ForceDue() // the idle window is crossed
+	if p.ConsumeIdle() {
+		t.Fatal("ConsumeIdle must report no command ran on an inactive day")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the stop command ran on an inactive day")
+	}
+	if !health.up() {
+		t.Fatal("the backend must be left up when the stop is skipped")
 	}
 }
 

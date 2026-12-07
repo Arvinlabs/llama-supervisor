@@ -39,10 +39,10 @@ lazy:
   # ("mon-sat", "1-6", "mon,wed,fri"). Day names: mon tue wed thu fri sat sun
   # (case-insensitive, full names like "saturday" also work); day numbers: 0
   # and 7 are Sunday, 1 is Monday ... 6 is Saturday, so Saturday alone is
-  # "sat" or "6". Empty (default) is active every day. On an inactive day a
-  # request that finds the backend down does not start it (it goes to the
-  # cloud fallback or a 502); the idle stop keeps working, so an inactive day
-  # ends with the backend stopped
+  # "sat" or "6". Empty (default) is active every day. On an inactive day
+  # both the start and the stop are skipped: a request that finds the
+  # backend down does not start it (it goes to the cloud fallback or a 502),
+  # and the idle stop leaves the backend as it is
   activeDays: ""
   # shell command that starts the backend, run by the first request that finds
   # the backend down (synchronously when sync is true, the default)

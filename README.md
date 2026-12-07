@@ -104,7 +104,7 @@ Only a request that is actually **served by the local backend** counts as activi
 |---|---|
 | `lazy.enable` | whether enabled, default `false` |
 | `lazy.interval` | seconds of local idle before the backend is stopped, default `3600` |
-| `lazy.activeDays` | restricts the weekdays the lazy lifecycle is active on: a day-of-week list (`mon-sat`, `1-6`, `mon,wed,fri`; 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday); empty (default) is active every day. On an inactive day the request-driven start is skipped (the request goes to the cloud fallback or a 502); the idle stop keeps working, so an inactive day ends with the backend stopped |
+| `lazy.activeDays` | restricts the weekdays the lazy lifecycle is active on: a day-of-week list (`mon-sat`, `1-6`, `mon,wed,fri`; 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday); empty (default) is active every day. On an inactive day both the request-driven start (the request goes to the cloud fallback or a 502) and the idle stop are skipped |
 | `lazy.startCommand` | shell command that starts the backend, run by the first request that finds the backend down (synchronously when `sync` is true) |
 | `lazy.stopCommand` | shell command that stops the backend, run when the idle timeout is crossed |
 | `lazy.sync` | whether the request that triggers a start waits for the backend to be ready (start command, readiness wait, prompt cache restore) before being served locally, default `true`; `false` makes the start asynchronous (the request goes to the cloud fallback or a 502 without waiting) |
