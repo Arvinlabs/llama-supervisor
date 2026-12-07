@@ -37,7 +37,7 @@ const (
 	// defaultField is the request field rewritten when a rule does not set one
 	defaultField = "reasoning_effort"
 	// propsTTL how long the fetched model path stays fresh before a re-fetch
-	propsTTL = 5 * time.Minute
+	propsTTL = 1 * time.Hour
 	// fetchTimeout bounds one GET /props round-trip
 	fetchTimeout = 5 * time.Second
 )

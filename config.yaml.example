@@ -219,7 +219,7 @@ request:
 
 # ===== thinking-level rewrite config: enabled when enable is true =====
 # the supervisor lazily fetches the backend's model (GET /props model_path,
-# with the global apiKey) on the first request and caches it for 5 minutes (the
+# with the global apiKey) on the first request and caches it for 1 hour (the
 # model changes across backend restarts); a failed fetch leaves that request
 # unrewritten and the next request retries. Per outbound
 # /v1/chat/completions request the first

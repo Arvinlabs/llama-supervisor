@@ -187,7 +187,7 @@ Request policy with two independent sub-features (each only takes effect when `r
 
 Thinking-level rewrite per the backend model actually loaded:
 
-- The backend's model path (`GET /props`, the `model_path` field, sent with the global `apiKey`) is fetched lazily on the first request and cached for 5 minutes, so a backend restart with a different model is picked up. A failed fetch leaves that request unrewritten and the next request retries (a stale cached value is kept when one exists).
+- The backend's model path (`GET /props`, the `model_path` field, sent with the global `apiKey`) is fetched lazily on the first request and cached for 1 hour, so a backend restart with a different model is picked up. A failed fetch leaves that request unrewritten and the next request retries (a stale cached value is kept when one exists).
 - Per outbound `/v1/chat/completions` request, the first rule whose `model` regular expression (Go regexp) matches the backend `model_path` applies its `mapping` to the request's thinking-level field (`field`, default `reasoning_effort`; a dotted path like `chat_template_kwargs.thinking` also works): when the field's value is a mapping key the value is replaced with the mapped value (string, number or boolean), otherwise — no field, unmapped value, no matching rule, or an unknown backend model — the request passes through byte-identical.
 - Cloud-routed requests are never rewritten (the cloud model has its own levels).
 
