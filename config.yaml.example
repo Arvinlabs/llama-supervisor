@@ -219,9 +219,9 @@ request:
 
 # ===== thinking-level rewrite config: enabled when enable is true =====
 # the supervisor lazily fetches the backend's model (GET /props model_path,
-# with the global apiKey) on the first request and caches it for 1 hour (the
-# model changes across backend restarts); a failed fetch leaves that request
-# unrewritten and the next request retries. Per outbound
+# with the global apiKey) on the first request and caches it for ttl seconds
+# (default 3600; the model changes across backend restarts); a failed fetch
+# leaves that request unrewritten and the next request retries. Per outbound
 # /v1/chat/completions request the first
 # rule whose model regular expression (Go regexp) matches the backend model path
 # applies its mapping: when the request's thinking-level field carries a value
@@ -231,6 +231,9 @@ request:
 # rewritten (the cloud model has its own levels)
 thinking:
   enable: false
+  # how long the fetched backend model path (GET /props model_path) is cached
+  # before a re-fetch, in seconds; default 3600
+  ttl: 3600
   rules:
     # the rule applies when this regular expression matches the backend's
     # model_path (GET /props)

@@ -36,8 +36,6 @@ const (
 	completionsPath = "/v1/chat/completions"
 	// defaultField is the request field rewritten when a rule does not set one
 	defaultField = "reasoning_effort"
-	// propsTTL how long the fetched model path stays fresh before a re-fetch
-	propsTTL = 1 * time.Hour
 	// fetchTimeout bounds one GET /props round-trip
 	fetchTimeout = 5 * time.Second
 )
@@ -52,10 +50,11 @@ type Rule struct {
 // Policy rewrites the thinking level of chat completion requests per the
 // backend model loaded on the local backend
 type Policy struct {
-	backend string
-	apiKey  string // the global backend key: key-protected deployments require it on /props
-	client  *http.Client
-	rules   []Rule
+	backend  string
+	apiKey   string // the global backend key: key-protected deployments require it on /props
+	client   *http.Client
+	rules    []Rule
+	propsTTL time.Duration // how long the fetched model path stays fresh before a re-fetch
 
 	mu        sync.Mutex
 	modelPath string    // the last fetched backend model path
@@ -64,13 +63,15 @@ type Policy struct {
 	warnThrottle atomic.Int64 // seconds of the last "model unknown" warning (rate limit)
 }
 
-// New builds the policy from the thinking config group's rules; it reports an
+// New builds the policy from the thinking config group's rules; ttl is how
+// long the fetched model path is cached before a re-fetch. It reports an
 // error on the first rule with an invalid model regular expression
-func New(backend, apiKey string, rules []config.ThinkingRule) (*Policy, error) {
+func New(backend, apiKey string, ttl time.Duration, rules []config.ThinkingRule) (*Policy, error) {
 	p := &Policy{
-		backend: backend,
-		apiKey:  apiKey,
-		client:  &http.Client{Timeout: fetchTimeout},
+		backend:  backend,
+		apiKey:   apiKey,
+		client:   &http.Client{Timeout: fetchTimeout},
+		propsTTL: ttl,
 	}
 	for i, r := range rules {
 		match, err := regexp.Compile(r.Model)
@@ -203,7 +204,7 @@ func (p *Policy) fetch(ctx context.Context) (string, error) {
 	}
 	p.mu.Lock()
 	p.modelPath = model
-	p.expires = time.Now().Add(propsTTL)
+	p.expires = time.Now().Add(p.propsTTL)
 	p.mu.Unlock()
 	return model, nil
 }

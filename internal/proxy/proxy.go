@@ -82,7 +82,7 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	// fetched lazily on the first request and cached (a failed fetch leaves the
 	// request unrewritten; the next request retries)
 	if cfg.Thinking.Enabled() {
-		tp, terr := thinking.New(cfg.Backend, cfg.ApiKey, cfg.Thinking.Rules)
+		tp, terr := thinking.New(cfg.Backend, cfg.ApiKey, config.ThinkingTTL(cfg), cfg.Thinking.Rules)
 		if terr != nil {
 			log.Fatalf("thinking: %v", terr)
 		}

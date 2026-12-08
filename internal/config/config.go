@@ -274,17 +274,29 @@ type ThinkingRule struct {
 
 // ThinkingGroup thinking-level rewrite config; Enable true means enabled. The
 // supervisor preloads the backend's model (GET /props model_path) at startup
-// and re-checks it every 5 minutes (the model changes across backend restarts):
+// and re-checks it after the model cache TTL expires (the model changes
+// across backend restarts):
 // per outbound /v1/chat/completions request, the first rule whose model
 // regular expression matches the backend model_path applies its mapping to the
 // request's thinking-level field
 type ThinkingGroup struct {
-	Enable bool           `yaml:"enable"`
-	Rules  []ThinkingRule `yaml:"rules"`
+	Enable bool `yaml:"enable"`
+	// TTL how long the fetched backend model path (GET /props model_path) is
+	// cached before a re-fetch, in seconds; default 3600
+	TTL   int            `yaml:"ttl"`
+	Rules []ThinkingRule `yaml:"rules"`
 }
 
 func (g *ThinkingGroup) Enabled() bool {
 	return g != nil && g.Enable
+}
+
+// ThinkingTTL returns the thinking group's model cache TTL (default 1h)
+func ThinkingTTL(cfg Config) time.Duration {
+	if cfg.Thinking != nil && cfg.Thinking.TTL > 0 {
+		return time.Duration(cfg.Thinking.TTL) * time.Second
+	}
+	return time.Hour
 }
 
 // CloudGroup cloud routing config; Enable true (and BaseURL and APIKey set)
@@ -534,6 +546,9 @@ func LoadConfig(path string) (Config, error) {
 			return cfg, err
 		}
 		cfg.Lazy.activeDays = sched
+	}
+	if cfg.Thinking != nil && cfg.Thinking.TTL < 0 {
+		return cfg, fmt.Errorf("thinking ttl %d: must not be negative", cfg.Thinking.TTL)
 	}
 	if cfg.Thinking != nil && cfg.Thinking.Enable {
 		if len(cfg.Thinking.Rules) == 0 {

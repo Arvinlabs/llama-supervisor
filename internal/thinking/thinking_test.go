@@ -32,7 +32,7 @@ func propsServer(t *testing.T, body, key string) *httptest.Server {
 
 func newPolicy(t *testing.T, backend, apiKey string, rules []config.ThinkingRule) *Policy {
 	t.Helper()
-	p, err := New(backend, apiKey, rules)
+	p, err := New(backend, apiKey, time.Hour, rules)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestFailedFetchLeavesRequestUntouchedAndNextRetries(t *testing.T) {
 }
 
 func TestNewRejectsBadRegexp(t *testing.T) {
-	if _, err := New("http://127.0.0.1:1", "", []config.ThinkingRule{{Model: "([", Mapping: map[string]any{"a": "b"}}}); err == nil {
+	if _, err := New("http://127.0.0.1:1", "", time.Hour, []config.ThinkingRule{{Model: "([", Mapping: map[string]any{"a": "b"}}}); err == nil {
 		t.Fatal("New with an invalid model regexp must fail")
 	}
 }
