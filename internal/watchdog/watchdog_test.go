@@ -62,7 +62,7 @@ func TestWatchdogTickDefaultTimes(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context()) // sample 1: baseline n=100
 	h.nDecoded.Store(105)
@@ -90,7 +90,7 @@ func TestWatchdogTickTriggersAfterTwoFast(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context()) // sample 1: baseline n=100
 	h.nDecoded.Store(200)
@@ -114,7 +114,7 @@ func TestWatchdogTickPauseWindow(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Pause: 90, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Pause: 90, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context()) // baseline, 1 fetch
 	h.nDecoded.Store(200)
@@ -155,7 +155,7 @@ func TestWatchdogTickRecovers(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context())
 	h.nDecoded.Store(200)
@@ -178,7 +178,7 @@ func TestWatchdogRequestDrivenProbing(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "", nil)
 
 	time.Sleep(300 * time.Millisecond)
 	if got := h.reqs.Load(); got != 0 {
@@ -219,7 +219,7 @@ func TestWatchdogTickIdle(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context())
 	p.Tick(t.Context())
@@ -278,7 +278,7 @@ func TestFetchSlotsRealShape(t *testing.T) {
 
 // a /slots fetch failure must not affect the baseline
 func TestWatchdogTickFetchFail(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.prev = watchdogState{processing: true, nDecoded: 100}
 	p.Tick(t.Context())
 	if p.prev.nDecoded != 100 {
@@ -289,7 +289,7 @@ func TestWatchdogTickFetchFail(t *testing.T) {
 // a /slots fetch failure breaks the over-speed streak (later non-consecutive fast samples must
 // not trigger) and opens a pause window for the configured pause duration
 func TestWatchdogTickFetchFailResetsStreak(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Pause: 90, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Pause: 90, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.prev = watchdogState{processing: true, nDecoded: 100}
 	p.wedges = 1        // previous sample was over speed, 1/2
 	p.Tick(t.Context()) // fetch fails: streak broken, pause window opened
@@ -315,7 +315,7 @@ func TestWatchdogLoopNonStreamTriggers(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context())       // sample 1: baseline n=100
 	p.OnStreamStart(1, false) // a non-streaming completion is in flight
@@ -342,7 +342,7 @@ func TestWatchdogLoopStreamHoldsUntilLoop(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, RepeatLimit: 3, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, RepeatLimit: 3, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context()) // baseline
 	id := 0
@@ -374,7 +374,7 @@ func TestWatchdogLoopUnknownTriggers(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "")
+	p := New(&config.WatchdogGroup{Enable: true, Interval: 1, MaxRate: 10, Times: 2, Command: ""}, srv.URL, "", nil)
 
 	p.Tick(t.Context()) // baseline
 	h.nDecoded.Store(300)
@@ -389,7 +389,7 @@ func TestWatchdogLoopUnknownTriggers(t *testing.T) {
 // hardRepeat: a streaming run of identical runes reaching hardRepeat triggers directly,
 // without any over-speed sample (the loop may decode at a normal speed below maxRate)
 func TestWatchdogHardRepeatTriggers(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: 5, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: 5, Command: ""}, "http://127.0.0.1:1", "", nil)
 	id := 0
 	p.OnStreamStart(id, true)
 	p.OnStreamContent(id, "aaa") // run 3 < 5, no trigger
@@ -404,7 +404,7 @@ func TestWatchdogHardRepeatTriggers(t *testing.T) {
 // hardRepeat is detected exactly once per run: a run already at the threshold keeps growing
 // without re-triggering (and the watchdog is paused anyway after the first trigger)
 func TestWatchdogHardRepeatOncePerRun(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: 3, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: 3, Command: ""}, "http://127.0.0.1:1", "", nil)
 	id := 0
 	p.OnStreamStart(id, true)
 	p.OnStreamContent(id, "///") // run reaches 3 -> trigger
@@ -419,7 +419,7 @@ func TestWatchdogHardRepeatOncePerRun(t *testing.T) {
 
 // hardRepeat <= 0 disables the independent check: even a very long run never triggers by itself
 func TestWatchdogHardRepeatDisabled(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: -1, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, HardRepeat: -1, Command: ""}, "http://127.0.0.1:1", "", nil)
 	id := 0
 	p.OnStreamStart(id, true)
 	p.OnStreamContent(id, strings.Repeat("a", 500))
@@ -434,7 +434,7 @@ func TestWatchdogHardRepeatDisabled(t *testing.T) {
 // run clear it, so an early legitimate run (a markdown divider) cannot poison a later,
 // unrelated over-speed judgment; a short jitter (a loop broken by one rune) does not clear it
 func TestWatchdogDegenerateExpires(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, HardRepeat: 0, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, HardRepeat: 0, Command: ""}, "http://127.0.0.1:1", "", nil)
 	id := 0
 	p.OnStreamStart(id, true)
 	p.OnStreamContent(id, "###") // run 3 -> degenerate
@@ -491,7 +491,7 @@ func draftObs(accepted, n int) observe.Observation {
 
 // N consecutive completions below minDraftRate trigger (entering a full pause)
 func TestObserveDraftTriggers(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.OnCompletion(draftObs(40, 100)) // 0.40 < 0.5, low 1/2
 	if p.paused() {
 		t.Fatal("a single low sample should not trigger")
@@ -502,7 +502,7 @@ func TestObserveDraftTriggers(t *testing.T) {
 
 // an accepted sample at/above the threshold resets the streak
 func TestObserveDraftResets(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.OnCompletion(draftObs(40, 100)) // low 1/2
 	p.OnCompletion(draftObs(90, 100)) // 0.90 >= 0.5, streak reset
 	p.OnCompletion(draftObs(40, 100)) // low 1/2 again
@@ -513,7 +513,7 @@ func TestObserveDraftResets(t *testing.T) {
 
 // acceptance exactly at the threshold is not "below" (>= is ok), so it never counts
 func TestObserveDraftAtThreshold(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.OnCompletion(draftObs(50, 100)) // 0.50 == 0.5, not below
 	p.OnCompletion(draftObs(50, 100))
 	if p.paused() {
@@ -523,12 +523,12 @@ func TestObserveDraftAtThreshold(t *testing.T) {
 
 // a disabled check (minDraftRate <= 0) and a no-draft observation are both ignored
 func TestObserveDraftIgnored(t *testing.T) {
-	disabled := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "")
+	disabled := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "", nil)
 	disabled.OnCompletion(draftObs(1, 100)) // very low, but the check is disabled
 	if disabled.paused() {
 		t.Fatal("a disabled check must not trigger")
 	}
-	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 2, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.OnCompletion(observe.Observation{Prompt: 10, Completion: 20, Total: 30}) // no draft data
 	if p.paused() {
 		t.Fatal("a no-draft observation must not trigger the draft check")
@@ -537,7 +537,7 @@ func TestObserveDraftIgnored(t *testing.T) {
 
 // while paused the draft check does no bookkeeping and cannot extend the pause window
 func TestObserveDraftWhilePaused(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 1, Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, MinDraftRate: 0.5, DraftTimes: 1, Command: ""}, "http://127.0.0.1:1", "", nil)
 	p.OnCompletion(draftObs(10, 100)) // low 1/1 -> trigger (runs in a goroutine) + pause
 	expectPaused(t, p)
 	until := p.pauseUntilEnd()
@@ -562,7 +562,7 @@ func TestBuildWatchdogConfigDraft(t *testing.T) {
 // the repeatChars whitelist: only the listed runes count toward the dead loop, a non-listed
 // rune breaks the run, and an empty whitelist keeps counting any rune
 func TestWatchdogRepeatWhitelist(t *testing.T) {
-	p := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, RepeatChars: "/", Command: ""}, "http://127.0.0.1:1", "")
+	p := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, RepeatChars: "/", Command: ""}, "http://127.0.0.1:1", "", nil)
 	id := 0
 	p.OnStreamStart(id, true)
 	p.OnStreamContent(id, "aaaa") // 'a' is not whitelisted: no loop
@@ -579,7 +579,7 @@ func TestWatchdogRepeatWhitelist(t *testing.T) {
 		t.Fatal("a whitelisted run reaching the limit must mark the stream degenerate")
 	}
 
-	q := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, Command: ""}, "http://127.0.0.1:1", "")
+	q := New(&config.WatchdogGroup{Enable: true, RepeatLimit: 3, Command: ""}, "http://127.0.0.1:1", "", nil)
 	q.OnStreamStart(id, true)
 	q.OnStreamContent(id, "aaa") // empty whitelist: any rune counts
 	if !q.streams[id].degenerate {

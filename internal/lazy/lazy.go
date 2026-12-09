@@ -2,7 +2,14 @@
 // by the first request that finds it down - synchronously (the request waits
 // for the backend to be ready and is then served locally, the default) or
 // asynchronously (the request goes to the cloud fallback or a 502) - and it is
-// stopped when it has been idle for the configured time
+// stopped when it has been idle for the configured time.
+//
+// The health state around a start/stop is owned by the shared lifecycle
+// tracker: a start marks the backend down and lets the tracker's readiness
+// probe settle it up (the prompt-cache restore runs as its ready hook, so the
+// backend only serves traffic once its cache is loaded); a stop marks it down
+// and settles the window immediately (the health poller confirms from the
+// port, the backend is meant to stay down).
 package lazy
 
 import (
@@ -16,18 +23,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
 	"github.com/Arvinlabs/llama-supervisor/internal/idle"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 	"github.com/Arvinlabs/llama-supervisor/internal/schedule"
 )
-
-// readyWaitTimeout bounds the readiness wait after a start: a very slow model
-// load just defers the health settle to the regular poller
-const readyWaitTimeout = 10 * time.Minute
 
 // cacheTimeout bounds a prompt cache save/restore request: a large context's
 // KV cache is a big file, but the transfer itself is fast
@@ -41,11 +44,11 @@ type Policy struct {
 	// user disconnect cannot cancel them
 	ctx      context.Context
 	tracker  *idle.Tracker // lazy idle tracker: timing starts only after the first local request
-	backend  string        // backend base URL (for the readiness wait)
+	backend  string        // backend base URL (for the slot cache API)
 	startCmd string
 	stopCmd  string
-	up       func() bool // current backend liveness verdict (the supervisor health tracker)
-	set      func(bool)  // force the liveness state once it is known (after a start/stop)
+	up       func() bool        // current backend liveness verdict (the supervisor health tracker)
+	lc       *lifecycle.Tracker // shared lifecycle tracker: a start marks down + waits for readiness (the cache restore is its ready hook), a stop marks down + settles
 
 	// slot prompt cache support (when g.SlotCache): every slot's cache is saved
 	// before the idle stop and restored right after a started backend is ready
@@ -65,19 +68,6 @@ type Policy struct {
 	// settle finishes, so the synchronous waiters (StartAndWait) wake up exactly
 	// once per settle
 	settled chan struct{}
-
-	// settling (atomic int) is true while a start is being settled (the
-	// readiness wait and the prompt-cache restore): the supervisor's health
-	// poller must not mark the backend up in that window - the backend's port
-	// is reachable long before its model and cache are ready
-	settling int32
-}
-
-// SettleActive reports whether a start is being settled (readiness wait or
-// prompt-cache restore in flight): the health poller must not force the
-// liveness state up in that window (the settle marks it up once done)
-func (l *Policy) SettleActive() bool {
-	return atomic.LoadInt32(&l.settling) == 1
 }
 
 // Sync reports whether a request that triggers a start waits for the backend
@@ -92,21 +82,29 @@ func (l *Policy) schedActive() bool {
 	return l.sched.Active(time.Now())
 }
 
-// New creates the policy; interval is the idle-stop threshold, up/set are the
-// supervisor's health state accessors, apiKey is the global backend API key
-func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, set func(bool)) *Policy {
+// New creates the policy; interval is the idle-stop threshold, up is the
+// supervisor's health state accessor, lc is the shared lifecycle tracker (the
+// prompt-cache restore is registered as its ready hook), apiKey is the global
+// backend API key
+func New(ctx context.Context, backend string, g *config.LazyGroup, interval time.Duration, apiKey string, up func() bool, lc *lifecycle.Tracker) *Policy {
 	l := &Policy{
 		ctx:       ctx,
 		backend:   backend,
 		startCmd:  g.StartCommand,
 		stopCmd:   g.StopCommand,
 		up:        up,
-		set:       set,
+		lc:        lc,
 		slotCache: g.SlotCache,
 		cacheFile: g.CacheFileName(),
 		apiKey:    apiKey,
 		syncStart: g.SyncEnabled(),
 		sched:     g.ActiveDaysSchedule(),
+	}
+	// the readiness settle restores the prompt cache before the backend serves
+	// traffic: the tracker runs the hook after /health reports ready and before
+	// the state flips up
+	if lc != nil && g.SlotCache {
+		lc.OnReady(func() { l.cacheSlots("restore") })
 	}
 	l.tracker = idle.NewLazy(interval, func(ctx context.Context) bool {
 		return l.stopBackend()
@@ -204,18 +202,29 @@ func (l *Policy) stopBackend() bool {
 	if !command.RunCommand(l.ctx, "lazy-stop", l.stopCmd) {
 		return false
 	}
-	l.set(false)
+	// mark the backend down at once and settle the window immediately: the
+	// backend is meant to stay down, so there is nothing to wait for - the
+	// health poller settles the state from the port (it is closed)
+	if l.lc != nil {
+		l.lc.MarkDown("lazy-stop")
+		l.lc.Settle()
+	}
 	log.Print("[lazy] backend stopped")
 	return true
 }
 
-// startBackend runs the start command and then waits (bounded) for the backend
-// to be truly ready, marking the health tracker up as soon as it is - so the
-// routing decision does not have to wait for a full health-poll interval. The
-// in-flight flag is released before the wait, so once the command finished the
-// next request that still finds the backend down can retry
+// startBackend marks the backend down, runs the start command, then lets the
+// shared lifecycle tracker wait for the backend to be truly ready: its
+// readiness probe settles the state up (the prompt-cache restore runs as the
+// ready hook, so the backend only serves traffic once its cache is loaded) -
+// no health-poll interval wait for the routing decision. The in-flight flag is
+// released before the wait, so once the command finished the next request that
+// still finds the backend down can retry (the newer mark supersedes this wait)
 func (l *Policy) startBackend() {
 	log.Print("[lazy] backend down, starting it asynchronously (the current requests are not waiting for it)")
+	if l.lc != nil {
+		l.lc.MarkDown("lazy-start")
+	}
 	success := command.RunCommand(l.ctx, "lazy-start", l.startCmd)
 	// release the flag before the readiness wait: once the command finished, the next
 	// request that still finds the backend down must be able to retry
@@ -224,10 +233,15 @@ func (l *Policy) startBackend() {
 	l.mu.Unlock()
 	if !success {
 		log.Print("[lazy] start command did not succeed; a later request will retry")
+		if l.lc != nil {
+			l.lc.Settle() // close the window now: the health poller settles the state
+		}
 		l.finishSettle()
 		return
 	}
-	l.waitReady()
+	if l.lc != nil {
+		l.lc.WaitForReady("lazy-start")
+	}
 	l.finishSettle()
 }
 
@@ -240,45 +254,6 @@ func (l *Policy) finishSettle() {
 		l.settled = nil
 	}
 	l.mu.Unlock()
-}
-
-// waitReady polls the backend /health every 0.5s until the service is truly
-// ready (2xx), restores the prompt cache (when enabled), then marks the
-// tracker up - so the backend only serves traffic once its cache is loaded;
-// bounded by readyWaitTimeout, so a very slow model load just defers the
-// settle to the regular health poller
-func (l *Policy) waitReady() {
-	atomic.StoreInt32(&l.settling, 1)
-	defer atomic.StoreInt32(&l.settling, 0)
-	ctx, cancel := context.WithTimeout(l.ctx, readyWaitTimeout)
-	defer cancel()
-	log.Printf("[lazy] waiting for backend %s to be ready", l.backend)
-	client := &http.Client{Timeout: 5 * time.Second}
-	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.backend+"/health", nil)
-		ok := false
-		if err == nil {
-			resp, err := client.Do(req)
-			if err == nil {
-				resp.Body.Close()
-				ok = resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
-			}
-		}
-		if ok {
-			log.Print("[lazy] backend ready")
-			if l.slotCache {
-				l.cacheSlots("restore")
-			}
-			l.set(true)
-			return
-		}
-		select {
-		case <-time.After(500 * time.Millisecond):
-		case <-ctx.Done():
-			log.Printf("[lazy] readiness wait ended (%v); the health poller will settle the state", ctx.Err())
-			return
-		}
-	}
 }
 
 // cacheSlots saves (action "save", on the idle stop) or restores (action

@@ -188,7 +188,7 @@ func TestLazyStartSyncWaitsForReady(t *testing.T) {
 	dir := t.TempDir()
 	cfg, _, _ := lazyTestConfig(localSrv.URL, dir)
 	sync := true
-	cfg.Lazy.Sync = &sync // the default, set explicitly for clarity
+	cfg.Lazy.Sync = &sync               // the default, set explicitly for clarity
 	cfg.Lazy.StartCommand = "sleep 0.5" // a slow start, like a real model load
 
 	ctx, cancel := context.WithCancel(context.Background())

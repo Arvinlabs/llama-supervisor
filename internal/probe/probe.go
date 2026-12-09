@@ -15,6 +15,7 @@ import (
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
 	"github.com/Arvinlabs/llama-supervisor/internal/idle"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 )
 
 type Config struct {
@@ -91,14 +92,16 @@ type Policy struct {
 	cmd     string
 	backend string
 	probe   Config
+	lc      *lifecycle.Tracker // shared lifecycle gate (nil when not wired): the backend is marked down and the readiness probe settles the state
 }
 
-func New(ctx context.Context, backend string, g *config.ProbeGroup, interval time.Duration, apiKey string) *Policy {
+func New(ctx context.Context, backend string, g *config.ProbeGroup, interval time.Duration, apiKey string, lc *lifecycle.Tracker) *Policy {
 	p := &Policy{
 		ctx:     ctx,
 		cmd:     g.Command,
 		backend: backend,
 		probe:   BuildProbeConfig(g, apiKey),
+		lc:      lc,
 	}
 	p.tracker = idle.New(interval, func(ctx context.Context) bool {
 		return p.runProbe(ctx)
@@ -129,7 +132,17 @@ func (p *Policy) runProbe(ctx context.Context) bool {
 		log.Print("[probe] no command configured, skip")
 		return false
 	}
-	return command.RunCommand(ctx, "health", p.cmd)
+	if p.lc != nil {
+		p.lc.MarkDown("probe")
+	}
+	ok := command.RunCommand(ctx, "health", p.cmd)
+	if p.lc != nil {
+		// the readiness settle runs in the background: the request path must
+		// not block on it (ServeHTTP's own waitBackendReady already holds the
+		// request until the backend is ready before forwarding)
+		p.lc.SettleWhenReady("probe")
+	}
+	return ok
 }
 
 // probeBackend probes whether the backend is usable (via a streaming chat completion)

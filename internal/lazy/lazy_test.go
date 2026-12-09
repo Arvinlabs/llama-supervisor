@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 	"github.com/Arvinlabs/llama-supervisor/internal/schedule"
 )
 
@@ -47,12 +48,25 @@ func waitFor(t *testing.T, what string, d time.Duration, fn func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// newTracker wires a lifecycle tracker onto the health stub: a mark flips the
+// stub down at once, a ready settle flips it up
+func newTracker(ctx context.Context, backend string, h *healthState) *lifecycle.Tracker {
+	return lifecycle.New(ctx, backend, time.Second, lifecycle.Hooks{
+		OnDown: func(string) { h.set(false) },
+		OnSettled: func(ready bool) {
+			if ready {
+				h.set(true)
+			}
+		},
+	})
+}
+
 func newTestPolicy(t *testing.T, backend string, h *healthState) *Policy {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	g := &config.LazyGroup{Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true"}
-	return New(ctx, backend, g, time.Second, "", h.up, h.set)
+	return New(ctx, backend, g, time.Second, "", h.up, newTracker(ctx, backend, h))
 }
 
 // the start is async: the call returns immediately, the start command runs, and
@@ -444,7 +458,7 @@ func TestStartRestoresPromptCacheWhenReady(t *testing.T) {
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
 		SlotCache: true, CacheFile: "my_cache_{id}.bin",
 	}
-	p := New(ctx, backend.URL, g, time.Second, "sekret", health.up, health.set)
+	p := New(ctx, backend.URL, g, time.Second, "sekret", health.up, newTracker(ctx, backend.URL, health))
 
 	if !p.StartAsync() {
 		t.Fatal("StartAsync must trigger a start on a down backend")
@@ -503,7 +517,7 @@ func TestStopSavesPromptCacheFirst(t *testing.T) {
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
 		SlotCache: true, // default file template
 	}
-	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, newTracker(ctx, backend.URL, health))
 	p.stopCmd = "true"
 
 	p.OnHTTPRequest()
@@ -539,7 +553,7 @@ func TestCacheSkippedWhenSlotListFails(t *testing.T) {
 		Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true",
 		SlotCache: true,
 	}
-	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, newTracker(ctx, backend.URL, health))
 	p.stopCmd = "true"
 
 	p.OnHTTPRequest()
@@ -576,7 +590,7 @@ func TestNoCacheTrafficWhenDisabled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	g := &config.LazyGroup{Enable: true, Interval: 1, StartCommand: "true", StopCommand: "true"}
-	p := New(ctx, backend.URL, g, time.Second, "", health.up, health.set)
+	p := New(ctx, backend.URL, g, time.Second, "", health.up, newTracker(ctx, backend.URL, health))
 
 	p.StartAsync()
 	waitFor(t, "the health tracker to be marked up", 5*time.Second, health.up)

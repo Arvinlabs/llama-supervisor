@@ -53,7 +53,7 @@ func TestBuildConfig(t *testing.T) {
 
 // matches: a pattern list matches the message; an empty list matches any non-empty message
 func TestMatches(t *testing.T) {
-	p, err := New(&config.ErrGuardGroup{Enable: true, Patterns: []string{"server_error", `out of memory`}}, context.Background())
+	p, err := New(&config.ErrGuardGroup{Enable: true, Patterns: []string{"server_error", `out of memory`}}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestMatches(t *testing.T) {
 	}
 
 	// empty pattern list: matches nothing (no trigger)
-	p2, err := New(&config.ErrGuardGroup{Enable: true}, context.Background())
+	p2, err := New(&config.ErrGuardGroup{Enable: true}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestOnBackendErrorRunsCommandOnMatch(t *testing.T) {
 		Enable:   true,
 		Patterns: []string{`out of memory`},
 		Command:  "touch " + hit,
-	}, context.Background())
+	}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestOnBackendErrorCooldownSuppressesBurst(t *testing.T) {
 		Patterns: []string{`boom`},
 		Command:  "echo 1 >> " + countFile,
 		Cooldown: 30, // 30s window
-	}, context.Background())
+	}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestOnBackendErrorNoCooldown(t *testing.T) {
 		Patterns: []string{`boom`},
 		Command:  "echo 1 >> " + countFile,
 		Cooldown: -1,
-	}, context.Background())
+	}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestOnBackendErrorNoCooldown(t *testing.T) {
 
 // no command configured: a match is logged only, nothing runs (and no panic)
 func TestOnBackendErrorNoCommand(t *testing.T) {
-	p, err := New(&config.ErrGuardGroup{Enable: true, Patterns: []string{`boom`}}, context.Background())
+	p, err := New(&config.ErrGuardGroup{Enable: true, Patterns: []string{`boom`}}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

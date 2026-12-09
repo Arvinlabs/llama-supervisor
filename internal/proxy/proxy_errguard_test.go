@@ -196,7 +196,7 @@ func TestCompletionTapIgnoresInjectedStreamError(t *testing.T) {
 		Enable:   true,
 		Patterns: []string{`stream interrupted`, `server_error`},
 		Command:  "touch " + hit,
-	}, context.Background())
+	}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestCompletionTapRealErrorThenInjected(t *testing.T) {
 		Enable:   true,
 		Patterns: []string{`out of memory`},
 		Command:  "touch " + hit,
-	}, context.Background())
+	}, context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

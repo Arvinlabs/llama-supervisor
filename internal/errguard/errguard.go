@@ -27,6 +27,7 @@ import (
 
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 	"github.com/Arvinlabs/llama-supervisor/internal/observe"
 )
 
@@ -59,18 +60,20 @@ func BuildConfig(g *config.ErrGuardGroup) (Config, error) {
 type Policy struct {
 	mu       sync.Mutex
 	config   Config
-	ctx      context.Context // server-level ctx: the command is terminated on shutdown
-	lastFire time.Time       // when the command last ran; guards the cooldown window
+	ctx      context.Context    // server-level ctx: the command is terminated on shutdown
+	lastFire time.Time          // when the command last ran; guards the cooldown window
+	lc       *lifecycle.Tracker // shared lifecycle gate (nil when not wired): the backend is marked down and the readiness probe settles the state
 }
 
 // New creates the policy from the config group; ctx is the server-level context
-// the command inherits (so a shutdown kills a running command)
-func New(g *config.ErrGuardGroup, ctx context.Context) (*Policy, error) {
+// the command inherits (so a shutdown kills a running command); lc is the shared
+// restart gate (nil when not wired)
+func New(g *config.ErrGuardGroup, ctx context.Context, lc *lifecycle.Tracker) (*Policy, error) {
 	c, err := BuildConfig(g)
 	if err != nil {
 		return nil, err
 	}
-	return &Policy{config: c, ctx: ctx}, nil
+	return &Policy{config: c, ctx: ctx, lc: lc}, nil
 }
 
 // matches reports whether the error message matches any pattern; an empty
@@ -109,5 +112,13 @@ func (p *Policy) OnBackendError(e observe.ErrorInfo) {
 		log.Print("[errguard] no command configured, skip")
 		return
 	}
-	go command.RunCommand(p.ctx, "errguard", cmd)
+	if p.lc != nil {
+		p.lc.MarkDown("errguard")
+	}
+	go func() {
+		command.RunCommand(p.ctx, "errguard", cmd)
+		if p.lc != nil {
+			p.lc.SettleWhenReady("errguard")
+		}
+	}()
 }

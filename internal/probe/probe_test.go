@@ -247,7 +247,7 @@ func TestProbePolicySurvivesRequestCtxCancel(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := New(t.Context(), srv.URL, &config.ProbeGroup{Enable: true, Interval: 1, Command: "true"}, time.Hour, "")
+	p := New(t.Context(), srv.URL, &config.ProbeGroup{Enable: true, Interval: 1, Command: "true"}, time.Hour, "", nil)
 	// force the idle deadline to be due
 	p.tracker.ForceDue()
 

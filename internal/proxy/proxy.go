@@ -19,6 +19,7 @@ import (
 	"github.com/Arvinlabs/llama-supervisor/internal/debug"
 	"github.com/Arvinlabs/llama-supervisor/internal/errguard"
 	"github.com/Arvinlabs/llama-supervisor/internal/lazy"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 	"github.com/Arvinlabs/llama-supervisor/internal/observe"
 	"github.com/Arvinlabs/llama-supervisor/internal/probe"
 	"github.com/Arvinlabs/llama-supervisor/internal/request"
@@ -52,6 +53,7 @@ type Supervisor struct {
 	stats          *stats.Policy      // stats consumer (nil when stats is disabled); accounts /v1/chat/completions token usage per day
 	health         *backendHealth     // backend-port liveness tracker (healthInterval)
 	healthInterval time.Duration      // interval between backend liveness polls
+	lifecycle      *lifecycle.Tracker // shared lifecycle gate: any policy running a start/stop/restart command marks the backend down and settles the window via a /health readiness probe (see pollHealth)
 	cloudFallback  bool               // route to the cloud when the local backend is down (cloud.fallback)
 	localInflight  atomic.Int64       // requests currently being served by the local backend: the background idle policies (restart, lazy stop) do not run their command while any is in flight
 	debug          *debug.Policy      // debug policy (nil when debug is disabled); Tap/TapOutbound dump inbound/outbound requests when the save paths are set
@@ -93,6 +95,27 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	// anything is known
 	p.health = &backendHealth{alive: true}
 	p.healthInterval = config.HealthInterval(cfg)
+	// the shared lifecycle gate: whenever a policy (restart, probe, watchdog,
+	// errguard, lazy) runs a start/stop/restart command it marks the backend down
+	// (the health tracker flips down at once, so the cloud fallback and every
+	// health consumer see it immediately, not at the next poll tick) and settles
+	// the window by probing the backend /health until the service is truly ready -
+	// only then does the state flip up (an in-place restart keeps the port
+	// listening while the model reloads, so the port alone must not settle it)
+	p.lifecycle = lifecycle.New(ctx, cfg.Backend, lifecycle.ReadyWaitTimeout, lifecycle.Hooks{
+		OnDown: func(source string) {
+			if p.health.up() {
+				log.Printf("[health] backend %s is down (%s)", p.backendDialAddr(), source)
+				p.health.set(false)
+			}
+		},
+		OnSettled: func(ready bool) {
+			if ready {
+				log.Printf("[health] backend %s is up (readiness probe settled)", p.backendDialAddr())
+				p.health.set(true)
+			}
+		},
+	})
 	if cfg.Stats.Enabled() {
 		p.stats = stats.New(cfg.Stats, ctx)
 		p.hub.Register(p.stats)
@@ -122,7 +145,7 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 		p.debug = debug.New(cfg.Debug)
 	}
 	if cfg.ErrGuard.Enabled() {
-		eg, err := errguard.New(cfg.ErrGuard, ctx)
+		eg, err := errguard.New(cfg.ErrGuard, ctx, p.lifecycle)
 		if err != nil {
 			log.Fatalf("errguard: %v", err)
 		}
@@ -205,13 +228,13 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	}
 
 	if cfg.Restart.Enabled() {
-		p.restart = restart.New(cfg.Restart, config.RestartInterval(cfg))
+		p.restart = restart.New(cfg.Restart, config.RestartInterval(cfg), p.lifecycle)
 	}
 	if cfg.Probe.Enabled() {
-		p.probe = probe.New(ctx, cfg.Backend, cfg.Probe, config.ProbeInterval(cfg), cfg.ApiKey)
+		p.probe = probe.New(ctx, cfg.Backend, cfg.Probe, config.ProbeInterval(cfg), cfg.ApiKey, p.lifecycle)
 	}
 	if cfg.Watchdog.Enabled() {
-		p.watchdog = watchdog.New(cfg.Watchdog, cfg.Backend, cfg.ApiKey)
+		p.watchdog = watchdog.New(cfg.Watchdog, cfg.Backend, cfg.ApiKey, p.lifecycle)
 		p.hub.Register(p.watchdog)
 		p.hub.RegisterStream(p.watchdog) // the over-speed trigger judges in-flight completions by their kind and generated content
 	}
@@ -224,7 +247,7 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	// needs a cloud route
 	p.cloudFallback = cfg.Cloud.Enabled() && config.CloudFallback(cfg)
 	if cfg.Lazy.Enabled() {
-		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), cfg.ApiKey, p.health.up, p.health.set)
+		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), cfg.ApiKey, p.health.up, p.lifecycle)
 	}
 	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil && p.thinking == nil {
 		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard, lazy and thinking all disabled, proxying only")
@@ -543,17 +566,18 @@ func (p *Supervisor) pollHealth(ctx context.Context) {
 	ticker := time.NewTicker(p.healthInterval)
 	defer ticker.Stop()
 	check := func() {
+		// a restart window is open (any policy just ran its restart command): the
+		// backend stays reported down for the whole window even if the port still
+		// accepts connections (an in-place restart keeps the listener up while the
+		// model reloads); once the window passes the port dial settles the state
+		if p.lifecycle.Restarting() {
+			return
+		}
 		addr := p.backendDialAddr()
 		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		up := err == nil
 		if up {
 			defer conn.Close()
-		}
-		// a lazy start is being settled (readiness wait or prompt-cache restore):
-		// its port is already reachable, but it must not be marked up before the
-		// settle finishes - the settle marks it up itself
-		if up && !p.health.up() && p.lazy != nil && p.lazy.SettleActive() {
-			return
 		}
 		if p.health.up() != up {
 			log.Printf("[health] backend %s is %s", addr, map[bool]string{true: "up", false: "down"}[up])

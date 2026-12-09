@@ -13,6 +13,7 @@ import (
 
 	"github.com/Arvinlabs/llama-supervisor/internal/command"
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
+	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
 	"github.com/Arvinlabs/llama-supervisor/internal/observe"
 )
 
@@ -143,7 +144,8 @@ type Policy struct {
 	mu          sync.Mutex
 	config      Config
 	backend     string
-	apiKey      string // Bearer API key sent when sampling /slots (none when empty)
+	apiKey      string             // Bearer API key sent when sampling /slots (none when empty)
+	lc          *lifecycle.Tracker // shared lifecycle gate (nil when not wired): the backend is marked down and the readiness probe settles the state
 	prev        watchdogState
 	wedges      int                  // consecutive over-speed /slots samples
 	draftWedges int                  // consecutive low draft-acceptance completions
@@ -157,11 +159,12 @@ type Policy struct {
 }
 
 // newWatchdogPolicy creates the watchdog policy; apiKey is the global apiKey
-func New(g *config.WatchdogGroup, backend string, apiKey string) *Policy {
+func New(g *config.WatchdogGroup, backend string, apiKey string, lc *lifecycle.Tracker) *Policy {
 	return &Policy{
 		config:  BuildWatchdogConfig(g),
 		backend: backend,
 		apiKey:  apiKey,
+		lc:      lc,
 		streams: make(map[int]*streamState),
 	}
 }
@@ -323,7 +326,13 @@ func (w *Policy) trigger(ctx context.Context, reason string) {
 		log.Print("[watchdog] no command configured, skip")
 		return
 	}
+	if w.lc != nil {
+		w.lc.MarkDown("watchdog")
+	}
 	command.RunCommand(ctx, "watchdog", w.config.Command)
+	if w.lc != nil {
+		w.lc.SettleWhenReady("watchdog")
+	}
 }
 
 // evaluateLoop is called when the over-speed streak is reached (and re-made on each further

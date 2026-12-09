@@ -295,13 +295,14 @@ func TestPollHealthDialsBackendPort(t *testing.T) {
 // while a lazy start is being settled (readiness wait, or the prompt-cache
 // restore) the poller must not flip the state up on a reachable port alone -
 // the backend is listening long before its model and cache are ready; the
-// settle marks the state up once it is done
+// settle holds the shared lifecycle window open until it is done, and the
+// settle marks the state up itself once it is
 func TestPollHealthWaitsForLazySettle(t *testing.T) {
 	// the dial target: a reachable port (what the backend does while loading)
 	dialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer dialSrv.Close()
 	// the lazy readiness probe: /health never reports ready, so the settle
-	// (and its flag) stays in flight
+	// (and its lifecycle window) stays in flight
 	settleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -316,17 +317,17 @@ func TestPollHealthWaitsForLazySettle(t *testing.T) {
 	sup.health = &backendHealth{alive: false}
 	sup.healthInterval = 100 * time.Millisecond
 	lz := lazy.New(context.Background(), settleSrv.URL,
-		&config.LazyGroup{Enable: true, StartCommand: "true", StopCommand: "true"}, time.Second, "", sup.health.up, sup.health.set)
+		&config.LazyGroup{Enable: true, StartCommand: "true", StopCommand: "true"}, time.Second, "", sup.health.up, sup.lifecycle)
 	sup.lazy = lz
 	sup.setBackendDialAddr(dialSrv.Listener.Addr().String())
 
 	lz.StartAsync()
 	deadline := time.Now().Add(3 * time.Second)
-	for !lz.SettleActive() && time.Now().Before(deadline) {
+	for !sup.lifecycle.Restarting() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !lz.SettleActive() {
-		t.Fatal("the settle must be in flight after a start")
+	if !sup.lifecycle.Restarting() {
+		t.Fatal("the settle must hold the lifecycle window open after a start")
 	}
 
 	// the poller starts only once the settle is in flight (its immediate
@@ -335,7 +336,8 @@ func TestPollHealthWaitsForLazySettle(t *testing.T) {
 	defer cancel()
 	go sup.pollHealth(ctx)
 
-	// several poll ticks see the reachable port: the state must stay down
+	// several poll ticks see the reachable port but the window is held open:
+	// the state must stay down
 	time.Sleep(400 * time.Millisecond)
 	if sup.health.up() {
 		t.Fatal("the health poller must not mark the backend up while a lazy settle is in flight")
