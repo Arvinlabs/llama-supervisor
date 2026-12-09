@@ -12,14 +12,55 @@ import (
 	"time"
 )
 
+// logBuffer is a concurrency-safe io.Writer that collects log output: the
+// watch goroutine writes into it while the test reads it, so it must be
+// guarded by a mutex (a plain bytes.Buffer is a data race)
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// snapshot returns the log output written so far
+func (l *logBuffer) snapshot() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// waitFor polls the buffer until it contains want or the deadline passes,
+// returning the last snapshot
+func (l *logBuffer) waitFor(want string, timeout time.Duration) string {
+	deadline := time.Now().Add(timeout)
+	for {
+		if s := l.snapshot(); strings.Contains(s, want) {
+			return s
+		}
+		if time.Now().After(deadline) {
+			return l.snapshot()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // captureLogs redirects the standard logger into a buffer for the test's duration
-func captureLogs(t *testing.T) *bytes.Buffer {
+func captureLogs(t *testing.T) *logBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &logBuffer{}
 	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
-	return &buf
+	log.SetOutput(buf)
+	t.Cleanup(func() {
+		log.SetOutput(old)
+		buf.mu.Lock()
+		buf.buf.Reset()
+		buf.mu.Unlock()
+	})
+	return buf
 }
 
 // blockedBody blocks every read until closed: it stands in for a backend still
@@ -70,8 +111,8 @@ func TestCtxBodyCompletedStreamCancelIsSilent(t *testing.T) {
 	}
 	cancel() // the client closes right after the last byte
 	time.Sleep(100 * time.Millisecond)
-	if strings.Contains(buf.String(), "client disconnected") {
-		t.Fatalf("a completed stream must not be logged as an abort: %q", buf.String())
+	if got := buf.snapshot(); strings.Contains(got, "client disconnected") {
+		t.Fatalf("a completed stream must not be logged as an abort: %q", got)
 	}
 }
 
@@ -109,12 +150,8 @@ func TestCtxBodyMidStreamCancelLogs(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	cancel() // the client disconnects mid-stream
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(buf.String(), "client disconnected") && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !strings.Contains(buf.String(), "client disconnected") {
-		t.Fatal("a mid-stream disconnect must be logged")
+	if got := buf.waitFor("client disconnected", 2*time.Second); !strings.Contains(got, "client disconnected") {
+		t.Fatalf("a mid-stream disconnect must be logged: %q", got)
 	}
 	select {
 	case <-rc.done:
