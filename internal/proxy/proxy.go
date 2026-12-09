@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -342,13 +343,26 @@ type ctxBody struct {
 	rc   io.ReadCloser
 	quit chan struct{}
 	once sync.Once
+	// done is set when the backend stream has been fully read (Read returned
+	// io.EOF): the generation is complete and there is nothing left to abort,
+	// so a client close racing the proxy's unwind is a harmless early shutdown,
+	// not a mid-stream disconnect (go-openai stops reading at the final [DONE]
+	// and closes the connection before the copy loop observes the backend EOF)
+	done atomic.Bool
 }
 
+// Read has no ctx pre-check on purpose: when the request ctx is canceled but
+// the backend EOF is already buffered, a pre-check would return
+// context.Canceled and mask that EOF (the done mark is exactly what tells the
+// watch goroutine the stream completed); the interrupt does not need the
+// pre-check anyway - watch Closes the body on ctx cancel, which unblocks a
+// pending Read with an error
 func (b *ctxBody) Read(p []byte) (int, error) {
-	if err := b.ctx.Err(); err != nil {
-		return 0, err
+	n, err := b.rc.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.done.Store(true)
 	}
-	return b.rc.Read(p)
+	return n, err
 }
 
 func (b *ctxBody) Close() error {
@@ -362,7 +376,7 @@ func (b *ctxBody) Close() error {
 	return nil
 }
 
-// watch starts a companion goroutine: on ctx cancel (client disconnect) log and Close the body;
+// watch starts a companion goroutine: on ctx cancel (client disconnect) Close the body;
 // on normal completion (Close) it exits, no leak.
 // Note: the log must be printed here, because a streaming copy error in ReverseProxy does not
 // go through ErrorHandler but panics with http.ErrAbortHandler, silently recovered by the server (Issue 23643)
@@ -370,7 +384,13 @@ func (b *ctxBody) watch() {
 	go func() {
 		select {
 		case <-b.ctx.Done():
-			log.Printf("[proxy] client disconnected, aborting backend stream: %v", b.ctx.Err())
+			// only a genuinely interrupted stream is logged: when the backend
+			// stream was already fully read, the client merely closed right
+			// after the last byte (an early shutdown racing the proxy's
+			// unwind) and there is nothing to abort
+			if !b.done.Load() {
+				log.Printf("[proxy] client disconnected, aborting backend stream: %v", b.ctx.Err())
+			}
 			b.Close()
 		case <-b.quit:
 		}
