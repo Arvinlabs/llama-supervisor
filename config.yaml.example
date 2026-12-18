@@ -299,6 +299,33 @@ cloud:
   # names tiktoken knows (e.g. "gpt-4o") select their encoding, an empty (default)
   # or unknown name uses the cl100k_base encoding
   tiktokenModel: ""
+  # model parameter overrides applied to the requests routed to the cloud,
+  # grouped in one object (local requests are never touched); every field is
+  # set when absent and replaced when present (the special value "-" deletes
+  # the field instead), dotted paths are allowed (e.g. "response_format.type"),
+  # and the YAML value keeps its JSON type. Applied after the llama.cpp-only
+  # field stripping, so an override also wins over a stripped field.
+  # The two sets are independent: only the set matching the request's mode is
+  # applied (they are never combined)
+  paramOverrides:
+    # the non-thinking set: applied when the request is NOT in thinking mode
+    nonThinking:
+      temperature: 1.0
+      max_tokens: 4096
+      # "-" deletes the field from the cloud body (no-op when it is absent)
+      seed: "-"
+    # the thinking set: applied when the request IS in thinking mode
+    thinking:
+      temperature: 0.6
+      # a "-" here deletes a field the client set
+      stop: "-"
+    # request field that signals thinking mode (dotted path allowed, e.g.
+    # "chat_template_kwargs.thinking"); default "reasoning_effort". The request
+    # is in thinking mode when the field carries an enabled value: true, a
+    # non-zero number, a string other than ""/none/off/disabled/false/no, a
+    # non-empty object ({"type":"enabled"} included) or array, or
+    # {"enabled": true}
+    thinkingField: "reasoning_effort"
 
 # ===== anthropic protocol support config: enabled when enable is true =====
 # when enabled the supervisor accepts the Anthropic Messages API at POST /v1/messages:

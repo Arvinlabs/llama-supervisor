@@ -70,6 +70,7 @@ type cloudRouter struct {
 	threshold      float64
 	outputReserve  int
 	estimateMargin float64
+	thinkingField  string // request field that signals thinking mode (cloud.paramOverrides.thinkingField)
 	localCtx       *localctx.Provider
 	estimator      *tokenest.Estimator
 	tokenizerName  string        // the counter that feeds the estimate ("backend" / "tiktoken/<encoding>"), for the logs
@@ -97,6 +98,7 @@ func newCloudRouter(cfg config.Config, backend string) *cloudRouter {
 		threshold:      config.CloudThreshold(cfg),
 		outputReserve:  config.CloudOutputReserve(cfg),
 		estimateMargin: config.CloudEstimateMargin(cfg),
+		thinkingField:  config.CloudThinkingField(cfg),
 		localCtx:       localctx.New(backend, cfg.ApiKey, cfg.Cloud.LocalMaxTokens),
 		estimator:      estimator,
 		tokenizerName:  tokenizerName,
@@ -229,6 +231,101 @@ func (cr *cloudRouter) rewriteModel(r *http.Request) {
 		}
 	}
 	restoreBody(r, out)
+}
+
+// applyParamOverrides writes the cloud.paramOverrides set matching the
+// request's mode into the body (set when the field is absent, replaced when
+// present, deleted with the special value "-"; dotted paths allowed). The two
+// sets are independent: a request in thinking mode (cloud.paramOverrides.
+// thinkingField carries an enabled value) only gets the Thinking set, any
+// other request only gets the NonThinking set. It runs after
+// sanitizeCloudBody in the cloud proxy's Rewrite, so an override of a
+// stripped llama.cpp-only field still lands on the cloud body; a body
+// carrying no overrides passes through untouched
+func (cr *cloudRouter) applyParamOverrides(r *http.Request) {
+	o := cr.cfg.ParamOverrides
+	if o == nil || (len(o.NonThinking) == 0 && len(o.Thinking) == 0) ||
+		r.Method != http.MethodPost || r.URL.Path != completionsPath {
+		return
+	}
+	body, ok := reqbody.Read(r)
+	if !ok {
+		return // the body was reinstalled untouched: never forward it empty
+	}
+	out := body
+	if len(bytes.TrimSpace(body)) > 0 {
+		// the thinking mode is judged on the body as the client sent it, before
+		// any override is written: an override of the thinking field itself
+		// cannot flip the classification
+		set := o.NonThinking
+		if isThinkingValue(gjson.GetBytes(body, cr.thinkingField)) {
+			set = o.Thinking
+		}
+		out = setOverrides(out, set)
+	}
+	restoreBody(r, out)
+}
+
+// overrideDeletes is the override value that removes the field from the body
+// instead of writing it (the string "-", a YAML scalar)
+const overrideDeletes = "-"
+
+// setOverrides writes overrides into a JSON body: absent fields are added,
+// present ones replaced (a dotted key writes a nested path); the value "-"
+// deletes the field instead (a no-op when it is absent); a failed write
+// leaves the body as it was
+func setOverrides(body []byte, overrides map[string]any) []byte {
+	for k, v := range overrides {
+		if s, ok := v.(string); ok && s == overrideDeletes {
+			if updated, derr := sjson.DeleteBytes(body, k); derr == nil {
+				body = updated
+			}
+			continue
+		}
+		if updated, serr := sjson.SetBytes(body, k, v); serr == nil {
+			body = updated
+		}
+	}
+	return body
+}
+
+// isThinkingValue reports whether the value of cloud.paramOverrides.thinkingField signals
+// thinking mode: true, a non-zero number, a string other than an "off" word
+// ("", none, off, disabled, false, no), a non-empty object ({"type":"enabled"}
+// or {"enabled":true} included) or a non-empty array. Absent, null, false, 0,
+// "off" words, an empty object/array or an object whose "enabled"/"type" is
+// off are non-thinking
+func isThinkingValue(v gjson.Result) bool {
+	if !v.Exists() || v.Type == gjson.Null {
+		return false
+	}
+	switch v.Type {
+	case gjson.True:
+		return true
+	case gjson.False:
+		return false
+	case gjson.Number:
+		return v.Float() != 0
+	case gjson.String:
+		switch strings.ToLower(strings.TrimSpace(v.String())) {
+		case "", "none", "off", "disabled", "false", "no":
+			return false
+		}
+		return true
+	}
+	if v.IsObject() {
+		if e := v.Get("enabled"); e.Exists() {
+			return isThinkingValue(e)
+		}
+		if t := v.Get("type"); t.Exists() {
+			return isThinkingValue(t)
+		}
+		return len(v.Map()) > 0
+	}
+	if v.IsArray() {
+		return len(v.Array()) > 0
+	}
+	return false
 }
 
 // sanitizeCloudBody strips the llama.cpp-specific fields (llamaCppOnlyParams)

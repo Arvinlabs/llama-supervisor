@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
 	"github.com/Arvinlabs/llama-supervisor/internal/lazy"
 )
@@ -171,6 +173,329 @@ func TestCloudKeepsSmallRequestLocal(t *testing.T) {
 	if local.hit("/v1/chat/completions") != 1 || cloud.hit("/v1/chat/completions") != 0 {
 		t.Fatalf("local hits = %d (want 1), cloud hits = %d (want 0)",
 			local.hit("/v1/chat/completions"), cloud.hit("/v1/chat/completions"))
+	}
+}
+
+// cloud.paramOverrides overwrites sampling parameters on the bodies routed to
+// the cloud (a present field is replaced, an absent one is set, dotted paths
+// work), and only there: a request kept local is untouched
+func TestCloudParamOverrides(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+	cloud := &completionRecorder{}
+	cloudSrv := httptest.NewServer(cloud.handler())
+	defer cloudSrv.Close()
+
+	sup := New(cloudTestConfig(localSrv.URL, cloudSrv.URL, func(g *config.CloudGroup) {
+		g.ParamOverrides = &config.CloudParamOverrides{NonThinking: map[string]any{
+			"temperature":           1.0,           // replaces the client's 0.7
+			"max_completion_tokens": 4096,          // sets a field the client did not send
+			"response_format.type":  "json_object", // dotted path
+		}}
+	}), context.Background())
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	// big body: routed to the cloud
+	resp, err := http.Post(srv.URL+completionsPath, "application/json",
+		bytes.NewReader(bytes.Join([][]byte{[]byte(`{"model":"m","temperature":0.7,"messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{'o'}, 20000), []byte(`"}]}`)}, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if cloud.hit(completionsPath) != 1 {
+		t.Fatalf("cloud hits = %d, want 1", cloud.hit(completionsPath))
+	}
+	b := []byte(cloud.body(completionsPath))
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 1.0 {
+		t.Errorf("cloud temperature = %v, want the override 1.0", got)
+	}
+	if got := gjson.GetBytes(b, "max_completion_tokens").Int(); got != 4096 {
+		t.Errorf("cloud max_completion_tokens = %d, want the override 4096", got)
+	}
+	if got := gjson.GetBytes(b, "response_format.type").String(); got != "json_object" {
+		t.Errorf("cloud response_format.type = %q, want the override json_object", got)
+	}
+
+	// a small request stays local: the overrides must not touch the local body
+	resp, err = http.Post(srv.URL+completionsPath, "application/json",
+		bytes.NewBufferString(`{"model":"m","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if local.hit(completionsPath) != 1 {
+		t.Fatalf("local hits = %d, want 1", local.hit(completionsPath))
+	}
+	lb := []byte(local.body(completionsPath))
+	if got := gjson.GetBytes(lb, "temperature").Float(); got != 0.7 {
+		t.Errorf("local temperature = %v, want the client's 0.7 (no override on the local path)", got)
+	}
+	if gjson.GetBytes(lb, "max_completion_tokens").Exists() {
+		t.Error("the local body must not carry the cloud override max_completion_tokens")
+	}
+}
+
+// an override of a field the sanitizer strips (llama.cpp-only) still lands on
+// the cloud body: the overrides run after the sanitize step
+func TestCloudParamOverrideWinsOverSanitize(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+	cloud := &completionRecorder{}
+	cloudSrv := httptest.NewServer(cloud.handler())
+	defer cloudSrv.Close()
+
+	sup := New(cloudTestConfig(localSrv.URL, cloudSrv.URL, func(g *config.CloudGroup) {
+		g.ParamOverrides = &config.CloudParamOverrides{NonThinking: map[string]any{"top_k": 64}}
+	}), context.Background())
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+completionsPath, "application/json",
+		bytes.NewReader(bytes.Join([][]byte{[]byte(`{"model":"m","top_k":40,"messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{'p'}, 20000), []byte(`"}]}`)}, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if cloud.hit(completionsPath) != 1 {
+		t.Fatalf("cloud hits = %d, want 1", cloud.hit(completionsPath))
+	}
+	if got := gjson.GetBytes([]byte(cloud.body(completionsPath)), "top_k").Int(); got != 64 {
+		t.Errorf("cloud top_k = %d, want the override 64 (the override must run after the sanitize)", got)
+	}
+}
+
+// the override value "-" deletes the field from the cloud body instead of
+// writing it: it removes a client-sent field (a dotted key removes a nested
+// one, keeping its siblings), the thinking set can delete a field the client
+// sent, and deleting an absent field is a no-op
+func TestCloudParamOverrideDelete(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+	cloud := &completionRecorder{}
+	cloudSrv := httptest.NewServer(cloud.handler())
+	defer cloudSrv.Close()
+
+	sup := New(cloudTestConfig(localSrv.URL, cloudSrv.URL, func(g *config.CloudGroup) {
+		g.ParamOverrides = &config.CloudParamOverrides{
+			NonThinking: map[string]any{
+				"seed":                 "-",
+				"response_format.type": "-",
+				"temperature":          1.0,
+				"not_sent_field":       "-", // absent: a no-op
+			},
+			Thinking: map[string]any{
+				"stop": "-",
+			},
+		}
+	}), context.Background())
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	post := func(extra string) []byte {
+		t.Helper()
+		body := bytes.Join([][]byte{
+			[]byte(`{"model":"m","seed":42,"response_format":{"type":"text","extra":1},"stop":["END"],` + extra + `"messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{'s'}, 20000), []byte(`"}]}`),
+		}, nil)
+		resp, err := http.Post(srv.URL+completionsPath, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		return []byte(cloud.body(completionsPath))
+	}
+
+	// non-thinking: the NonThinking deletions apply, the thinking deletion does not
+	b := post("")
+	if gjson.GetBytes(b, "seed").Exists() {
+		t.Error("cloud body still carries seed (nonThinking \"-\" must delete it)")
+	}
+	if gjson.GetBytes(b, "response_format.type").Exists() {
+		t.Error("cloud body still carries response_format.type (nonThinking dotted \"-\" must delete it)")
+	}
+	if gjson.GetBytes(b, "response_format.extra").Int() != 1 {
+		t.Error("deleting response_format.type must keep its sibling field extra")
+	}
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 1.0 {
+		t.Errorf("temperature = %v, want the nonThinking override 1.0", got)
+	}
+	if got := gjson.GetBytes(b, "stop").Array(); len(got) != 1 || got[0].String() != "END" {
+		t.Errorf("non-thinking stop = %v, want the client's [END] kept", got)
+	}
+
+	// thinking: the thinking deletion removes the stop field; nonThinking's
+	// overrides are independent and do not apply at all
+	b = post(`"reasoning_effort":"high",`)
+	if gjson.GetBytes(b, "stop").Exists() {
+		t.Error("thinking cloud body still carries stop (thinking \"-\" must delete it)")
+	}
+	if gjson.GetBytes(b, "temperature").Exists() {
+		t.Error("thinking cloud body carries the nonThinking temperature override (the sets must be independent)")
+	}
+	if gjson.GetBytes(b, "seed").Int() != 42 {
+		t.Errorf("thinking seed = %v, want the client's 42 kept (no nonThinking override applied)", gjson.GetBytes(b, "seed").Int())
+	}
+}
+
+// cloud.paramOverrides holds two independent override sets: nonThinking is
+// applied to requests that are NOT in thinking mode, thinking to requests
+// that are (the configured thinking field, reasoning_effort by default,
+// carries an enabled value). The sets are never combined
+func TestCloudParamOverridesByThinkingMode(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+	cloud := &completionRecorder{}
+	cloudSrv := httptest.NewServer(cloud.handler())
+	defer cloudSrv.Close()
+
+	sup := New(cloudTestConfig(localSrv.URL, cloudSrv.URL, func(g *config.CloudGroup) {
+		g.ParamOverrides = &config.CloudParamOverrides{
+			NonThinking: map[string]any{"temperature": 0.7, "max_tokens": 2048},
+			Thinking:    map[string]any{"temperature": 1.3, "max_completion_tokens": 8192},
+		}
+	}), context.Background())
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	post := func(extra string) []byte {
+		body := bytes.Join([][]byte{
+			[]byte(`{"model":"m",` + extra + `"messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{'q'}, 20000), []byte(`"}]}`),
+		}, nil)
+		resp, err := http.Post(srv.URL+completionsPath, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		return []byte(cloud.body(completionsPath))
+	}
+
+	// thinking mode (reasoning_effort high): only the thinking set applies
+	b := post(`"reasoning_effort":"high",`)
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 1.3 {
+		t.Errorf("thinking temperature = %v, want the thinking override 1.3", got)
+	}
+	if got := gjson.GetBytes(b, "max_completion_tokens").Int(); got != 8192 {
+		t.Errorf("thinking max_completion_tokens = %d, want the thinking override 8192", got)
+	}
+	if gjson.GetBytes(b, "max_tokens").Exists() {
+		t.Error("a thinking request must not get the nonThinking-only override max_tokens (the sets are independent)")
+	}
+	if got := gjson.GetBytes(b, "reasoning_effort").String(); got != "high" {
+		t.Errorf("cloud reasoning_effort = %q, want the client's high passed through", got)
+	}
+
+	// non-thinking (no thinking field): only the nonThinking set applies
+	b = post("")
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 0.7 {
+		t.Errorf("non-thinking temperature = %v, want the nonThinking override 0.7", got)
+	}
+	if got := gjson.GetBytes(b, "max_tokens").Int(); got != 2048 {
+		t.Errorf("non-thinking max_tokens = %d, want the nonThinking override 2048", got)
+	}
+	if gjson.GetBytes(b, "max_completion_tokens").Exists() {
+		t.Error("a non-thinking request must not get the thinking-only override")
+	}
+
+	// an explicit "off" value is non-thinking
+	b = post(`"reasoning_effort":"none",`)
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 0.7 {
+		t.Errorf("reasoning_effort none: temperature = %v, want the nonThinking override 0.7", got)
+	}
+	if gjson.GetBytes(b, "max_completion_tokens").Exists() {
+		t.Error("reasoning_effort none must not get the thinking-only override")
+	}
+}
+
+// cloud.paramOverrides.thinkingField points at the request field that carries
+// the thinking signal: a dotted path (chat_template_kwargs.thinking here)
+// classifies the request, so the thinking override set follows the client's
+// model family
+func TestCloudParamOverridesCustomThinkingField(t *testing.T) {
+	local := &completionRecorder{}
+	localSrv := httptest.NewServer(local.handler())
+	defer localSrv.Close()
+	cloud := &completionRecorder{}
+	cloudSrv := httptest.NewServer(cloud.handler())
+	defer cloudSrv.Close()
+
+	sup := New(cloudTestConfig(localSrv.URL, cloudSrv.URL, func(g *config.CloudGroup) {
+		g.ParamOverrides = &config.CloudParamOverrides{
+			NonThinking:   map[string]any{"temperature": 0.7},
+			Thinking:      map[string]any{"temperature": 1.3},
+			ThinkingField: "chat_template_kwargs.thinking",
+		}
+	}), context.Background())
+	srv := httptest.NewServer(sup)
+	defer srv.Close()
+
+	post := func(extra string) []byte {
+		body := bytes.Join([][]byte{
+			[]byte(`{"model":"m",` + extra + `"messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{'r'}, 20000), []byte(`"}]}`),
+		}, nil)
+		resp, err := http.Post(srv.URL+completionsPath, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return []byte(cloud.body(completionsPath))
+	}
+
+	b := post(`"chat_template_kwargs":{"thinking":true},`)
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 1.3 {
+		t.Errorf("nested thinking true: temperature = %v, want the thinking override 1.3", got)
+	}
+	b = post(`"chat_template_kwargs":{"thinking":false},`)
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 0.7 {
+		t.Errorf("nested thinking false: temperature = %v, want the nonThinking override 0.7", got)
+	}
+	// reasoning_effort is not the configured thinking field here: ignored
+	b = post(`"reasoning_effort":"high",`)
+	if got := gjson.GetBytes(b, "temperature").Float(); got != 0.7 {
+		t.Errorf("reasoning_effort is not the configured field: temperature = %v, want 0.7", got)
+	}
+}
+
+// the thinking-signal value classification of cloud.paramOverrides.thinkingField
+func TestIsThinkingValue(t *testing.T) {
+	cases := []struct {
+		json string
+		want bool
+	}{
+		{`true`, true}, {`false`, false}, {`0`, false}, {`1`, true},
+		{`"high"`, true}, {`"minimal"`, true}, {`"none"`, false}, {`"off"`, false},
+		{`"disabled"`, false}, {`"false"`, false}, {`"no"`, false}, {`""`, false},
+		{`{"type":"enabled","budget_tokens":1024}`, true}, {`{"type":"disabled"}`, false},
+		{`{"enabled":true}`, true}, {`{"enabled":false}`, false}, {`{}`, false},
+		{`[]`, false}, {`[1]`, true}, {`null`, false},
+	}
+	for _, c := range cases {
+		if got := isThinkingValue(gjson.Parse(c.json)); got != c.want {
+			t.Errorf("isThinkingValue(%s) = %v, want %v", c.json, got, c.want)
+		}
+	}
+	if isThinkingValue(gjson.GetBytes([]byte(`{"model":"m"}`), "reasoning_effort")) {
+		t.Error("an absent thinking field must be non-thinking")
 	}
 }
 

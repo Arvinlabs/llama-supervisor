@@ -207,6 +207,7 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 				}
 				p.cloudRoute.rewriteModel(pr.Out)
 				sanitizeCloudBody(pr.Out)
+				p.cloudRoute.applyParamOverrides(pr.Out)
 				p.cloudRoute.setAuth(pr.Out)
 				negotiateCompression(pr.Out)
 			},

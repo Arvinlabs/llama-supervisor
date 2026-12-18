@@ -350,6 +350,44 @@ type CloudGroup struct {
 	// Tokenizer is "tiktoken"; any name tiktoken knows (e.g. "gpt-4o") selects
 	// its encoding, an empty or unknown name uses cl100k_base
 	TiktokenModel string `yaml:"tiktokenModel"`
+	// ParamOverrides the model parameter override config applied to the requests
+	// routed to the cloud, grouped in one object: the independent NonThinking
+	// and Thinking sets, and the ThinkingField that picks between them
+	ParamOverrides *CloudParamOverrides `yaml:"paramOverrides"`
+}
+
+// CloudParamOverrides cloud model-parameter override config: one object
+// grouping the two independent override sets and the thinking-mode switch
+type CloudParamOverrides struct {
+	// NonThinking request fields written into the body routed to the cloud when
+	// the request is NOT in thinking mode (set when absent, replaced when
+	// present; a dotted path like "response_format.type" is allowed; the
+	// special value "-" deletes the field instead). The YAML value keeps its
+	// JSON type (string, number, boolean, object). Applied after the sanitize
+	// step, so an override also wins over a stripped llama.cpp-only field
+	NonThinking map[string]any `yaml:"nonThinking"`
+	// Thinking request fields written into the body routed to the cloud when
+	// the request IS in thinking mode (see ThinkingField): the same semantics
+	// (a "-" deletes a field the client set). Independent of NonThinking: the
+	// two sets are never combined, only the one matching the request's mode is
+	// applied
+	Thinking map[string]any `yaml:"thinking"`
+	// ThinkingField the request field that signals thinking mode (a dotted path
+	// like "chat_template_kwargs.thinking" is allowed); default
+	// "reasoning_effort". A request is in thinking mode when the field is
+	// present and enabled: true, a non-zero number, a string other than
+	// ""/"none"/"off"/"disabled"/"false"/"no", a non-empty object/array
+	// ({"type":"enabled"} included), or {"enabled": true}
+	ThinkingField string `yaml:"thinkingField"`
+}
+
+// ThinkingFieldName returns the effective field that signals thinking mode
+// (default "reasoning_effort"); safe on a nil receiver
+func (o *CloudParamOverrides) ThinkingFieldName() string {
+	if o != nil && o.ThinkingField != "" {
+		return o.ThinkingField
+	}
+	return "reasoning_effort"
 }
 
 func (g *CloudGroup) Enabled() bool {
@@ -378,6 +416,17 @@ func CloudEstimateMargin(cfg Config) float64 {
 		return cfg.Cloud.EstimateMargin
 	}
 	return 1
+}
+
+// CloudThinkingField returns the request field that signals thinking mode for
+// the cloud overrides (cloud.paramOverrides.thinkingField, default
+// "reasoning_effort")
+func CloudThinkingField(cfg Config) string {
+	var o *CloudParamOverrides
+	if cfg.Cloud != nil {
+		o = cfg.Cloud.ParamOverrides
+	}
+	return o.ThinkingFieldName()
 }
 
 // StatsGroup stats policy config; Enable true (and SavePath non-empty) means enabled
@@ -533,6 +582,18 @@ func LoadConfig(path string) (Config, error) {
 		case "", "backend", "tiktoken":
 		default:
 			return cfg, fmt.Errorf("cloud tokenizer %q: must be \"backend\" or \"tiktoken\"", cfg.Cloud.Tokenizer)
+		}
+		if po := cfg.Cloud.ParamOverrides; po != nil {
+			for k := range po.NonThinking {
+				if strings.TrimSpace(k) == "" {
+					return cfg, fmt.Errorf("cloud paramOverrides.nonThinking: empty field name")
+				}
+			}
+			for k := range po.Thinking {
+				if strings.TrimSpace(k) == "" {
+					return cfg, fmt.Errorf("cloud paramOverrides.thinking: empty field name")
+				}
+			}
 		}
 	}
 	sched, err := schedule.Parse(cfg.StartupCommandActiveDays)

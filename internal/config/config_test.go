@@ -32,6 +32,8 @@ func TestLoadConfigValidatesCloudFields(t *testing.T) {
 		{"missing apiKey", "backend: http://127.0.0.1:8080\ncloud:\n  enable: true\n  baseUrl: https://api.deepseek.com\n"},
 		{"bad baseUrl", "backend: http://127.0.0.1:8080\ncloud:\n  enable: true\n  baseUrl: api.deepseek.com\n  apiKey: sk-x\n"},
 		{"unknown tokenizer", "backend: http://127.0.0.1:8080\ncloud:\n  tokenizer: heuristics\n"},
+		{"empty overrides nonThinking key", "backend: http://127.0.0.1:8080\ncloud:\n  paramOverrides:\n    nonThinking:\n      \"\": 1\n"},
+		{"empty overrides thinking key", "backend: http://127.0.0.1:8080\ncloud:\n  paramOverrides:\n    thinking:\n      \"\": 1\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -57,6 +59,14 @@ cloud:
   maxConcurrency: 8
   tokenizer: "tiktoken"
   tiktokenModel: "gpt-4o"
+  paramOverrides:
+    nonThinking:
+      temperature: 1.0
+      response_format:
+        type: json_object
+    thinking:
+      temperature: 0.6
+    thinkingField: "chat_template_kwargs.thinking"
 `)
 	if err != nil {
 		t.Fatalf("valid config rejected: %v", err)
@@ -72,6 +82,24 @@ cloud:
 	}
 	if got := CloudEstimateMargin(cfg); got != 1.15 {
 		t.Fatalf("estimateMargin = %v, want the configured 1.15", got)
+	}
+	if cfg.Cloud.ParamOverrides == nil {
+		t.Fatal("paramOverrides missing")
+	}
+	if got := cfg.Cloud.ParamOverrides.NonThinking["temperature"]; got != 1.0 {
+		t.Fatalf("paramOverrides.nonThinking temperature = %v, want 1.0", got)
+	}
+	if got := cfg.Cloud.ParamOverrides.NonThinking["response_format"]; got == nil {
+		t.Fatal("paramOverrides.nonThinking response_format missing (a nested object must keep its type)")
+	}
+	if got := cfg.Cloud.ParamOverrides.Thinking["temperature"]; got != 0.6 {
+		t.Fatalf("paramOverrides.thinking temperature = %v, want 0.6", got)
+	}
+	if got := CloudThinkingField(cfg); got != "chat_template_kwargs.thinking" {
+		t.Fatalf("thinkingField = %q, want the configured path", got)
+	}
+	if got := CloudThinkingField(Config{}); got != "reasoning_effort" {
+		t.Fatalf("default thinkingField = %q, want reasoning_effort", got)
 	}
 }
 
