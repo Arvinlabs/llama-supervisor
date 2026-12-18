@@ -85,11 +85,12 @@ type DebugGroup struct {
 	Command  string `yaml:"command"`  // shell command run on request
 	SavePath string `yaml:"savePath"` // when debug is enabled, directory the inbound proxied requests are dumped to as plain text files named by the request time; empty disables saving
 	// OutSavePath when debug is enabled, directory the outbound proxied requests (after the request
-	// policy has rewritten it, when enabled) are dumped to as plain text files named by the request
-	// time; empty disables saving
+	// policy has rewritten it, when enabled; location-routed requests carry their group's custom
+	// headers) are dumped to as plain text files named by the request time; empty disables saving
 	OutSavePath string `yaml:"outSavePath"`
 	// RespSavePath when debug is enabled, directory the backend responses are dumped to as JSON
-	// files named by the response time: non-streaming bodies are stored as the parsed JSON (or
+	// files named by the response time (location-routed responses are dumped too):
+	// non-streaming bodies are stored as the parsed JSON (or
 	// base64-encoded when not valid JSON), streaming (SSE) chat completions are assembled into
 	// the non-streaming structure (deltas merged into one message, usage/timings from the final
 	// chunk); empty disables saving
@@ -429,6 +430,37 @@ func CloudThinkingField(cfg Config) string {
 	return o.ThinkingFieldName()
 }
 
+// LocationRule is one location routing rule: requests whose path starts with
+// any of Paths (longest prefix wins across all rules) are proxied to Backend,
+// and the group's custom Headers are set on every outbound request (they
+// override whatever the client sent under the same header name)
+type LocationRule struct {
+	// Paths the path prefixes routed to this backend (e.g. "/v1/embeddings");
+	// every prefix in the rule shares the backend and headers
+	Paths []string `yaml:"paths"`
+	// Backend the target base URL, e.g. http://127.0.0.1:8082; the request
+	// path is forwarded unchanged
+	Backend string `yaml:"backend"`
+	// Headers the custom header values sent to the backend on every request of
+	// this group (header name -> value); the names are fully customizable
+	// (Authorization, X-Api-Key, ...) and replace the client's values
+	Headers map[string]string `yaml:"headers"`
+}
+
+// LocationsGroup location routing config; Enable true (and at least one rule)
+// means enabled. Requests matching a rule's path prefixes bypass the whole
+// local pipeline (auth, request policy, cloud routing, idle trackers) and are
+// proxied straight to the rule's dedicated backend with the group's custom
+// headers applied
+type LocationsGroup struct {
+	Enable bool           `yaml:"enable"` // whether enabled
+	Rules  []LocationRule `yaml:"rules"`
+}
+
+func (g *LocationsGroup) Enabled() bool {
+	return g != nil && g.Enable
+}
+
 // StatsGroup stats policy config; Enable true (and SavePath non-empty) means enabled
 type StatsGroup struct {
 	Enable     bool   `yaml:"enable"`     // whether enabled
@@ -472,6 +504,7 @@ type Config struct {
 	Thinking    *ThinkingGroup  `yaml:"thinking"`
 	Cloud       *CloudGroup     `yaml:"cloud"`
 	Anthropic   *AnthropicGroup `yaml:"anthropic"`
+	Locations   *LocationsGroup `yaml:"locations"`
 	Stats       *StatsGroup     `yaml:"stats"`
 	Debug       *DebugGroup     `yaml:"debug"`
 	ErrGuard    *ErrGuardGroup  `yaml:"errguard"`
@@ -625,6 +658,26 @@ func LoadConfig(path string) (Config, error) {
 			}
 			if len(r.Mapping) == 0 {
 				return cfg, fmt.Errorf("thinking rules[%d].mapping empty", i)
+			}
+		}
+	}
+	if cfg.Locations != nil && cfg.Locations.Enable {
+		if len(cfg.Locations.Rules) == 0 {
+			return cfg, fmt.Errorf("locations enabled but no rules configured")
+		}
+		for i := range cfg.Locations.Rules {
+			r := &cfg.Locations.Rules[i]
+			if len(r.Paths) == 0 {
+				return cfg, fmt.Errorf("locations rules[%d].paths missing", i)
+			}
+			for _, p := range r.Paths {
+				if !strings.HasPrefix(p, "/") {
+					return cfg, fmt.Errorf("locations rules[%d].paths %q: must start with \"/\"", i, p)
+				}
+			}
+			u, err := url.Parse(r.Backend)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return cfg, fmt.Errorf("locations rules[%d].backend %q is not a valid http(s) URL", i, r.Backend)
 			}
 		}
 	}

@@ -190,11 +190,13 @@ debug:
   # the dump stays plain text); empty disables saving
   savePath: ""
   # when debug is enabled: directory to dump every outbound proxied request to (after the request
-  # policy has rewritten it, when request.enable is true) using the same plain text format as
-  # savePath; empty disables saving
+  # policy has rewritten it, when request.enable is true; location-routed requests are dumped
+  # with their group's custom headers applied) using the same plain text format as savePath;
+  # empty disables saving
   outSavePath: ""
   # when debug is enabled: directory to dump every backend response to as a JSON file named by
-  # the response time (YYYYMMDD_HHMMSS.mmm.json): the status line, the headers and the body -
+  # the response time (YYYYMMDD_HHMMSS.mmm.json; location-routed responses are dumped too):
+  # the status line, the headers and the body -
   # a non-streaming body is stored as the parsed JSON (base64-encoded when not valid JSON),
   # a streaming (SSE) chat completion is assembled into the same non-streaming structure
   # (the per-chunk deltas merged into one message, usage/timings taken from the final chunk);
@@ -341,3 +343,31 @@ anthropic:
   # through to the backend unchanged
   modelMap:
     # "claude-sonnet-4-5": "default"
+
+# ===== locations routing config: enabled when enable is true =====
+# a routing split of the normal proxying: a request whose path starts with a
+# rule's prefix is routed to that rule's dedicated backend with the group's
+# custom headers applied, instead of the local backend or the cloud; the
+# request keeps the inbound handling (auth, access log) but is not local
+# backend activity (no idle refresh, probe or lazy start); the longest
+# matching prefix wins across all rules
+locations:
+  enable: false
+  rules:
+    # one group: paths -> backend, with the group's custom header values
+    - paths:
+        - "/v1/embeddings"
+        - "/v1/rerank"
+      backend: "http://127.0.0.1:8082"
+      # custom headers set on every outbound request of this group (names are
+      # fully customizable; they override whatever the client sent under the
+      # same header name)
+      headers:
+        Authorization: "Bearer sk-other-backend"
+        X-Custom-Header: "value"
+    # another group, its own backend and headers
+    - paths:
+        - "/api/other"
+      backend: "https://other.example.com"
+      headers:
+        X-Api-Key: "secret"

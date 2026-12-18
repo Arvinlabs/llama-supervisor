@@ -250,6 +250,40 @@ Notes:
 - The pipeline's injected stream error event (abnormal stream end) is relayed to the client as an Anthropic `event: error`, and a stream that ends without a terminal chunk is closed with a synthesized `message_delta` + `message_stop` so clients never hang.
 - Tools, tool results, images (inline base64 becomes a data URL, URL sources pass through) and usage (input / cache / output tokens) are carried across; protocol-unique fields that cannot be expressed on the other side are dropped with a logged diagnostic.
 
+### locations
+
+A routing split of the normal proxying: each rule declares a group of path prefixes, the dedicated backend they are routed to, and the group's custom header values. A request whose path starts with a rule's prefix keeps the inbound handling (auth, debug tap, access log) but is routed to that rule's backend instead of the local backend or the cloud; the longest matching prefix wins across all rules:
+
+```yaml
+locations:
+  enable: true
+  rules:
+    - paths:
+        - "/v1/embeddings"
+        - "/v1/rerank"
+      backend: "http://127.0.0.1:8082"
+      headers:
+        Authorization: "Bearer sk-other-backend"
+        X-Custom-Header: "value"
+    - paths:
+        - "/api/other"
+      backend: "https://other.example.com"
+      headers:
+        X-Api-Key: "secret"
+```
+
+| Field | Description |
+|---|---|
+| `locations.enable` | whether location routing is enabled, default `false` |
+| `locations.rules[].paths` | the path prefixes routed to this backend (must start with `/`); every prefix in the rule shares the backend and headers |
+| `locations.rules[].backend` | the target base URL (`http`/`https`); the request path is forwarded unchanged |
+| `locations.rules[].headers` | custom header values set on every outbound request of the group (header name → value); the names are fully customizable (`Authorization`, `X-Api-Key`, ...) and override whatever the client sent under the same name |
+
+Notes:
+
+- A location request is not local backend activity: it neither refreshes the idle trackers (restart/probe/lazy stop) nor triggers a lazy start, probe or watchdog sampling, and the cloud routing decision is skipped; the target backend's own credentials come from the group's headers (they override the client's values under the same header name, everything else passes through).
+- Streaming (SSE) responses are flushed unbuffered; a location backend that is unreachable answers 502 `location backend unavailable`.
+
 ### stats
 
 Per-day token usage accounting, only for `/v1/chat/completions` (all other endpoints are ignored). One JSON file per day (`YYYY-MM-DD.json`) is saved to `stats.savePath`, holding the day's cumulative counters and the subset of them that was routed to the cloud (`cloud`, see the `cloud` section):
@@ -295,5 +329,5 @@ Manual trigger and request/response dump. With `debug.enable` true, requesting `
 | `debug.path` | endpoint path, default `/debug/command`; GET/POST runs the command synchronously and returns the result |
 | `debug.command` | shell command run on request |
 | `debug.savePath` | when debug is enabled, every inbound proxied request is dumped to this directory, generated from exactly what the client sent; default empty (saving disabled) |
-| `debug.outSavePath` | when debug is enabled, every outbound proxied request is dumped to this directory after the request policy has rewritten it (when `request.enable` is true), using the same plain text format as `debug.savePath`; default empty (saving disabled) |
-| `debug.respSavePath` | when debug is enabled, every backend response is dumped to this directory as a JSON file: non-streaming bodies stored as the parsed JSON (base64-encoded when not valid JSON), streaming (SSE) chat completions assembled into the non-streaming structure (deltas merged into one message, `usage`/`timings` from the final chunk); default empty (saving disabled) |
+| `debug.outSavePath` | when debug is enabled, every outbound proxied request is dumped to this directory after the request policy has rewritten it (when `request.enable` is true; location-routed requests are dumped with their group's custom headers applied), using the same plain text format as `debug.savePath`; default empty (saving disabled) |
+| `debug.respSavePath` | when debug is enabled, every backend response (including location-routed ones) is dumped to this directory as a JSON file: non-streaming bodies stored as the parsed JSON (base64-encoded when not valid JSON), streaming (SSE) chat completions assembled into the non-streaming structure (deltas merged into one message, `usage`/`timings` from the final chunk); default empty (saving disabled) |

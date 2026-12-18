@@ -21,6 +21,7 @@ import (
 	"github.com/Arvinlabs/llama-supervisor/internal/errguard"
 	"github.com/Arvinlabs/llama-supervisor/internal/lazy"
 	"github.com/Arvinlabs/llama-supervisor/internal/lifecycle"
+	"github.com/Arvinlabs/llama-supervisor/internal/locations"
 	"github.com/Arvinlabs/llama-supervisor/internal/observe"
 	"github.com/Arvinlabs/llama-supervisor/internal/probe"
 	"github.com/Arvinlabs/llama-supervisor/internal/request"
@@ -62,6 +63,7 @@ type Supervisor struct {
 	lazy           *lazy.Policy       // lazy lifecycle policy (nil when disabled); starts the backend on the first request that finds it down (synchronously by default, the request waits for readiness; asynchronously with lazy.sync false), stops it after the idle timeout
 	anthropic      *anthropic.Handler // Anthropic /v1/messages handler (nil when the anthropic protocol is disabled)
 	thinking       *thinking.Policy   // thinking-level rewrite policy (nil when disabled); rewrites the reasoning_effort field of local chat completions per the backend model
+	locations      *locations.Policy  // location routing policy (nil when disabled); proxies configured path prefixes to dedicated backends with custom headers
 }
 
 // New creates the reverse proxy to the backend; ctx is the server-level ctx (probes do not follow user requests)
@@ -158,6 +160,26 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	if cfg.Anthropic.Enabled() {
 		p.anthropic = anthropic.New(selfBaseURL(cfg.Host, cfg.Port), cfg.Anthropic.ModelMap)
 	}
+	// location routing: configured path prefixes are a split of the normal
+	// proxy routing (see ServeHTTP): a matched request is proxied to its
+	// rule's dedicated backend with the group's custom headers instead of the
+	// local backend or the cloud; its outbound dump rides the same tap
+	// transport as the local and cloud proxies
+	if cfg.Locations.Enabled() {
+		var locRT http.RoundTripper
+		if p.debug != nil && cfg.Debug.OutSavePath != "" {
+			locRT = &outboundTapTransport{inner: http.DefaultTransport, policy: p.debug}
+		}
+		// the location responses get the shared client-disconnect abort (the
+		// ctxBody part of wrapResponse) plus the debug dump, but none of the
+		// pipeline-specific wraps (guardBody/completionTap): a location
+		// completion is not local backend activity
+		lp, lerr := locations.New(cfg.Locations, locRT, p.wrapLocationResponse)
+		if lerr != nil {
+			log.Fatalf("locations: %v", lerr)
+		}
+		p.locations = lp
+	}
 	// outbound request dump: the transport taps the request as it is about to be sent, i.e. after
 	// the request policy has rewritten it (when the request policy is enabled)
 	if p.debug != nil && cfg.Debug.OutSavePath != "" {
@@ -251,8 +273,8 @@ func New(cfg config.Config, ctx context.Context) *Supervisor {
 	if cfg.Lazy.Enabled() {
 		p.lazy = lazy.New(ctx, cfg.Backend, cfg.Lazy, config.LazyInterval(cfg), cfg.ApiKey, p.health.up, p.lifecycle)
 	}
-	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil && p.thinking == nil {
-		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard, lazy and thinking all disabled, proxying only")
+	if p.restart == nil && p.probe == nil && p.watchdog == nil && p.request == nil && p.cloudRoute == nil && p.anthropic == nil && p.stats == nil && p.debug == nil && p.errguard == nil && p.lazy == nil && p.thinking == nil && p.locations == nil {
+		log.Print("[config] restart, probe, watchdog, request, cloud, anthropic, stats, debug, errguard, lazy, thinking and locations all disabled, proxying only")
 	}
 	return p
 }
@@ -416,6 +438,17 @@ func (p *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.debug.Tap(r) // no-op when debug.savePath is not set
 	}
 	rec := &statusRecorder{ResponseWriter: w}
+	// location routing: a split of the normal proxy routing - a request whose
+	// path matches a rule's prefix keeps the inbound handling above (auth,
+	// debug tap) but goes straight to the rule's dedicated backend with the
+	// group's custom headers, instead of the local backend or the cloud: it is
+	// neither local backend activity (no idle refresh, probe, lazy start or
+	// watchdog sampling) nor a cloud decision
+	if locProxy, locBackend := p.locations.Route(r); locProxy != nil {
+		locProxy.ServeHTTP(rec, r)
+		logAccess(rec.status, locBackend, r, start)
+		return
+	}
 	// lazy start: the backend is reported down - start it. Synchronous
 	// (lazy.sync, the default): the current request waits for the backend to be
 	// truly ready and is then served locally; if the wait gives up (the client
@@ -628,22 +661,21 @@ func selfBaseURL(host string, port int) string {
 }
 
 // wrapResponse wraps the backend response body with the shared response pipeline
-// (used by both the local and the cloud proxy): early abort on client disconnect
-// (ctxBody), the injected stream error event on abnormal ends (guardBody), the
-// completion observation tap (the error guard is passed per proxy: the cloud
+// (used by both the local and the cloud proxy; the location proxies reuse only
+// its client-disconnect part, see wrapLocationResponse): early abort on client
+// disconnect (ctxBody, via wrapClientAbort), the injected stream error event on
+// abnormal ends (guardBody), the completion observation tap (the error guard is passed per proxy: the cloud
 // responses use a nil guard, so a cloud error payload never triggers the local
 // self-heal command), and the response dump when debug is enabled.
 // cloud tells whether the response comes from the cloud backend: its observation
 // is tagged Cloud and only delivered to the consumers that opted in (stats), and
 // the local consumers (watchdog) never see it
 func (p *Supervisor) wrapResponse(res *http.Response, guard *errguard.Policy, cloud bool) error {
-	cb := &ctxBody{ctx: res.Request.Context(), rc: res.Body, quit: make(chan struct{})}
+	cb := p.wrapClientAbort(res)
 	// only SSE chat completion streams can receive the injected error event; any other
 	// response (non-stream JSON, /completion, /slots, ...) keeps the plain body
 	if res.Body != nil && shouldInjectStreamError(res) {
 		res.Body = &guardBody{inner: cb, ctx: res.Request.Context()}
-	} else {
-		res.Body = cb
 	}
 	// completion tap: parse the completion's observation out of the response and fan it
 	// out to the consumers (outermost wrap, so an injected stream error event still
@@ -674,7 +706,32 @@ func (p *Supervisor) wrapResponse(res *http.Response, guard *errguard.Policy, cl
 	if p.debug != nil {
 		p.debug.TapResponse(res)
 	}
+	return nil
+}
+
+// wrapClientAbort wraps res.Body with ctxBody and starts the disconnect watch
+// goroutine (the backend stream is aborted early on client disconnect); shared
+// by wrapResponse (the local/cloud pipeline) and the location proxies, whose
+// responses get this abort and the debug dump but none of the pipeline-specific
+// wraps (the error-guard stream injection and the completion observation must
+// not attribute a location response to the local backend)
+func (p *Supervisor) wrapClientAbort(res *http.Response) *ctxBody {
+	cb := &ctxBody{ctx: res.Request.Context(), rc: res.Body, quit: make(chan struct{})}
+	res.Body = cb
 	cb.watch()
+	return cb
+}
+
+// wrapLocationResponse is the location proxies' response wrapper: the shared
+// client-disconnect abort plus the debug response dump; deliberately without
+// the guardBody/completionTap wraps of wrapResponse (a location completion is
+// not local backend activity and must not reach stats/watchdog or the local
+// error guard)
+func (p *Supervisor) wrapLocationResponse(res *http.Response) error {
+	p.wrapClientAbort(res)
+	if p.debug != nil {
+		p.debug.TapResponse(res)
+	}
 	return nil
 }
 

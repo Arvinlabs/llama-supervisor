@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -117,6 +118,19 @@ func main() {
 		log.Print("[config] anthropic enabled: /v1/messages proxied via the OpenAI pipeline")
 	} else {
 		log.Print("[config] anthropic disabled")
+	}
+	if cfg.Locations.Enabled() {
+		log.Printf("[config] locations enabled: %d rule(s) proxying path groups to dedicated backends", len(cfg.Locations.Rules))
+		for i, r := range cfg.Locations.Rules {
+			var names []string
+			for k := range r.Headers {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			log.Printf("[config] locations rule %d: paths=%v backend=%s headers=%v", i, r.Paths, r.Backend, names)
+		}
+	} else {
+		log.Print("[config] locations disabled")
 	}
 	if cfg.Cloud.Enabled() {
 		conc := "unlimited"
