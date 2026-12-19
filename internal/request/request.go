@@ -2,6 +2,7 @@ package request
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/Arvinlabs/llama-supervisor/internal/config"
@@ -48,11 +49,18 @@ func (p *Policy) register(pl plugin) {
 }
 
 // Authorize runs the inbound check of every plugin that implements inboundChecker.
-// On the first rejection it writes the rejection response itself (an OpenAI-format
-// 401 error) to w and returns false; the request passes when all checkers accept it
+// On the first rejection it drains the unread request body, then writes the rejection
+// response itself (an OpenAI-format 401 error) to w and returns false; the request
+// passes when all checkers accept it
 func (p *Policy) Authorize(w http.ResponseWriter, r *http.Request) bool {
 	for _, pl := range p.plugins {
 		if c, ok := pl.(inboundChecker); ok && !c.Authorize(r) {
+			// Drain the unread request body before answering: Go's server only
+			// drains ~256KB after the handler returns and then closes the
+			// connection, so a front proxy (nginx) still streaming a large
+			// request body to the upstream would see its write reset and reply
+			// 502 Bad Gateway instead of passing the 401 through
+			_, _ = io.Copy(io.Discard, r.Body)
 			p.writeUnauthorized(w)
 			return false
 		}
