@@ -106,6 +106,33 @@ func TestEstimateReusesThePrefix(t *testing.T) {
 	}
 }
 
+// a cached entry whose text is longer than the shared prefix (a branched or
+// edited conversation) must NOT be reused: its stored count covers bytes the
+// new text does not have, so the text is recounted in full
+func TestEstimateNoReuseWhenCachedIsNotAPrefix(t *testing.T) {
+	fc := &fakeCounter{}
+	e := &Estimator{counter: fc}
+	// seed the cache with a longer text that the new input only partially shares
+	e.store("hello world again and again", 27)
+
+	turn := func(content string) []byte {
+		return []byte(`{"messages":[{"role":"user","content":"` + content + `"}]}`)
+	}
+	// the new text is shorter than the cached one and diverges from it
+	got, err := e.Estimate(context.Background(), turn("hello world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// reuse would have reported 27 + 5 = 32; the whole text is 11 runes
+	if got.Text != 11 || got.Reused != 0 {
+		t.Fatalf("Estimate = %+v; want Text 11, Reused 0 (a diverged cache is not reusable)", got)
+	}
+	want := []string{"hello world"}
+	if calls := fc.lastCalls(); len(calls) != 1 || calls[0] != want[0] {
+		t.Errorf("counter calls = %q, want %q", calls, want)
+	}
+}
+
 // concurrent conversations: interleaved requests from two growing chats each
 // reuse their own cached prefix (the LRU keeps both), so neither pays for a
 // full recount on every turn

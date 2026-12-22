@@ -231,26 +231,32 @@ func (e *Estimator) Estimate(ctx context.Context, body []byte) (Result, error) {
 }
 
 // countText counts the tokens of the prompt text, reusing the prefix cache:
-// the cached entry sharing the longest prefix with the new text (the
-// append-a-turn pattern of whichever conversation this request belongs to)
-// contributes its count, and only the new suffix goes to the counter; with no
-// reusable entry the whole text is counted. The cache is updated with the new
-// text and its total count. The split point is trimmed back to a whitespace
-// boundary so the two counted pieces do not end/start inside the same word
-// (BPE would otherwise merge tokens across the split); the boundary can still
-// shift the total by a token or two, which the estimate margin absorbs
+// an entry is reusable only when its whole text is a prefix of the new text
+// (the append-a-turn pattern of whichever conversation this request belongs
+// to) - then its stored count covers exactly the shared bytes and only the
+// new suffix goes to the counter. A cached entry that merely shares a partial
+// prefix (a branched or edited conversation, a shorter request) is NOT
+// reusable: its count includes bytes the new text does not have, so such a
+// text is recounted in full. The cache is updated with the new text and its
+// total count. The split point is trimmed back to a whitespace boundary so
+// the two counted pieces do not end/start inside the same word (BPE would
+// otherwise merge tokens across the split); the boundary can still shift the
+// total by a token or two, which the estimate margin absorbs
 func (e *Estimator) countText(ctx context.Context, text string) (tokens, reused int, err error) {
 	e.mu.Lock()
-	best, bestN := -1, 0
+	best, bestSplit := -1, 0
 	for i := range e.cache {
-		if n := trimToBoundary(commonPrefixLen(e.cache[i].text, text), text); n > bestN {
-			best, bestN = i, n
+		if !strings.HasPrefix(text, e.cache[i].text) {
+			continue
+		}
+		if n := trimToBoundary(len(e.cache[i].text), text); n > bestSplit {
+			best, bestSplit = i, n
 		}
 	}
-	if bestN > 0 {
+	if best >= 0 {
 		prevTokens := e.cache[best].tokens
 		e.mu.Unlock()
-		suffix, serr := e.counter.Count(ctx, text[bestN:])
+		suffix, serr := e.counter.Count(ctx, text[bestSplit:])
 		if serr != nil {
 			return 0, 0, serr
 		}
@@ -282,20 +288,6 @@ func (e *Estimator) store(text string, tokens int) {
 		e.cache = e.cache[:len(e.cache)-1]
 		total -= len(last.text)
 	}
-}
-
-// commonPrefixLen returns the length of the longest byte prefix the two texts
-// share
-func commonPrefixLen(a, b string) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	i := 0
-	for i < n && a[i] == b[i] {
-		i++
-	}
-	return i
 }
 
 // trimToBoundary walks the common prefix length back to a split point that
