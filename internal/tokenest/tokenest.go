@@ -14,9 +14,10 @@
 // are byte-identical) only the new suffix is sent to the counter - the shared
 // prefix's count is reused instead of recounted. Concurrent conversations each
 // keep their own cached prefix, so interleaved requests still hit. The split
-// point is trimmed back to a whitespace boundary so BPE tokens do not straddle
-// it; the boundary can still shift the count by a token or two, which the
-// caller's estimate margin absorbs
+// is exactly the cached text's end, so no byte is counted twice; when the two
+// pieces happen to meet inside a word (messages are concatenated without
+// separators) the count can still differ from the whole-text encoding by a
+// token or two, which the caller's estimate margin absorbs
 package tokenest
 
 import (
@@ -234,14 +235,16 @@ func (e *Estimator) Estimate(ctx context.Context, body []byte) (Result, error) {
 // an entry is reusable only when its whole text is a prefix of the new text
 // (the append-a-turn pattern of whichever conversation this request belongs
 // to) - then its stored count covers exactly the shared bytes and only the
-// new suffix goes to the counter. A cached entry that merely shares a partial
-// prefix (a branched or edited conversation, a shorter request) is NOT
-// reusable: its count includes bytes the new text does not have, so such a
-// text is recounted in full. The cache is updated with the new text and its
-// total count. The split point is trimmed back to a whitespace boundary so
-// the two counted pieces do not end/start inside the same word (BPE would
-// otherwise merge tokens across the split); the boundary can still shift the
-// total by a token or two, which the estimate margin absorbs
+// new suffix goes to the counter; a text exactly equal to a cached one
+// (a retry) reuses its count without counting anything. A cached entry that
+// merely shares a partial prefix (a branched or edited conversation, a shorter
+// request) is NOT reusable: its count includes bytes the new text does not
+// have, so such a text is recounted in full. The cache is updated with the new text and its
+// total count. The split is exactly the cached text's end, so the reused
+// count and the counted suffix cover disjoint bytes; if the two pieces meet
+// inside a word (messages are concatenated without separators) the whole-text
+// encoding may merge them into a token or two fewer, which the estimate margin
+// absorbs (over-counting is the safe direction for the routing decision)
 func (e *Estimator) countText(ctx context.Context, text string) (tokens, reused int, err error) {
 	e.mu.Lock()
 	best, bestSplit := -1, 0
@@ -249,12 +252,18 @@ func (e *Estimator) countText(ctx context.Context, text string) (tokens, reused 
 		if !strings.HasPrefix(text, e.cache[i].text) {
 			continue
 		}
-		if n := trimToBoundary(len(e.cache[i].text), text); n > bestSplit {
+		if n := len(e.cache[i].text); n > bestSplit {
 			best, bestSplit = i, n
 		}
 	}
 	if best >= 0 {
 		prevTokens := e.cache[best].tokens
+		if bestSplit == len(text) {
+			// exactly the cached text (a retry): its count is already exact,
+			// and the counter would choke on the empty remainder
+			e.mu.Unlock()
+			return prevTokens, prevTokens, nil
+		}
 		e.mu.Unlock()
 		suffix, serr := e.counter.Count(ctx, text[bestSplit:])
 		if serr != nil {
@@ -290,23 +299,7 @@ func (e *Estimator) store(text string, tokens int) {
 	}
 }
 
-// trimToBoundary walks the common prefix length back to a split point that
-// does not fall inside a word: while the byte before the split is an ASCII
-// letter or digit (which BPE keeps merging with the following bytes), the
-// split moves one byte earlier, so the counted suffix starts at (or right
-// after) a word boundary. Non-ASCII bytes (CJK, emoji, ...) are left as
-// safe split points: cl100k-family encodings tokenize them per character
-func trimToBoundary(n int, text string) int {
-	for n > 0 && isWordByte(text[n-1]) {
-		n--
-	}
-	return n
-}
 
-// isWordByte reports whether the byte continues an ASCII word (letters, digits)
-func isWordByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-}
 
 // extractPrompt pulls the prompt text (in request order), the number of image
 // parts, the message count and the raw tools size out of a chat completion

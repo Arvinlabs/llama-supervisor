@@ -57,8 +57,8 @@ func (f *fakeCounter) lastCalls() []string {
 }
 
 // the prefix cache: a text that extends the previous one counts only the new
-// suffix (split at a whitespace boundary), reusing the cached prefix's count;
-// a text that does not extend it is recounted in full
+// suffix (split exactly at the cached text's end), reusing the cached prefix's
+// count; a text that does not extend it is recounted in full
 func TestEstimateReusesThePrefix(t *testing.T) {
 	fc := &fakeCounter{}
 	e := &Estimator{counter: fc}
@@ -75,14 +75,14 @@ func TestEstimateReusesThePrefix(t *testing.T) {
 	}
 
 	// appends a turn: the new text extends the cached one, only the suffix
-	// ("world, and more", split after the space so the word starts fresh)
-	// goes to the counter
+	// (", and more", everything past the cached text's end) goes to the
+	// counter
 	second, err := e.Estimate(context.Background(), turn("hello world, and more"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Text != 26 || second.Reused != 11 {
-		t.Fatalf("second Estimate = %+v; want Text 11+15=26, Reused 11", second)
+	if second.Text != 21 || second.Reused != 11 {
+		t.Fatalf("second Estimate = %+v; want Text 11+10=21, Reused 11", second)
 	}
 
 	// a text that shares no reusable prefix is recounted in full
@@ -94,7 +94,7 @@ func TestEstimateReusesThePrefix(t *testing.T) {
 		t.Fatalf("third Estimate = %+v; want Text 7, Reused 0", third)
 	}
 
-	want := []string{"hello world", "world, and more", "goodbye"}
+	want := []string{"hello world", ", and more", "goodbye"}
 	got := fc.lastCalls()
 	if len(got) != len(want) {
 		t.Fatalf("counter calls = %q, want %q", got, want)
@@ -103,6 +103,34 @@ func TestEstimateReusesThePrefix(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("counter call %d = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+// a text exactly equal to the cached one (a retry, a repeated request) reuses
+// the cached count without another counter call: nothing is new to count, and
+// the counter would choke on an empty remainder
+func TestEstimateExactRepeatReusesWithoutRecount(t *testing.T) {
+	fc := &fakeCounter{}
+	e := &Estimator{counter: fc}
+	body := []byte(`{"messages":[{"role":"user","content":"hello world"}]}`)
+	first, err := e.Estimate(context.Background(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.Estimate(context.Background(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Text != first.Text || second.Reused != first.Text {
+		t.Fatalf("repeat Estimate = %+v, want Text %d and Reused %d", second, first.Text, first.Text)
+	}
+	if calls := fc.lastCalls(); len(calls) != 1 || calls[0] != "hello world" {
+		t.Errorf("counter calls = %q, want exactly one full count", calls)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.cache) != 1 {
+		t.Errorf("cache holds %d entries after a repeat, want 1 (no duplicate)", len(e.cache))
 	}
 }
 
@@ -176,8 +204,8 @@ func TestEstimateReusesMultipleConversations(t *testing.T) {
 	want := []string{
 		"AAAalpha question",
 		"BBBbeta question",
-		"question follow-up",
-		"question once more",
+		" follow-up",
+		" once more",
 	}
 	got := fc.lastCalls()
 	if len(got) != len(want) {
@@ -225,7 +253,7 @@ func TestEstimatePrefixReuseWithBackend(t *testing.T) {
 	if len(payloads) != 2 {
 		t.Fatalf("got %d /tokenize calls, want 2", len(payloads))
 	}
-	if !strings.Contains(payloads[1], `"content":"world, and more"`) {
+	if !strings.Contains(payloads[1], `"content":", and more"`) {
 		t.Errorf("second /tokenize payload = %s, want only the new suffix", payloads[1])
 	}
 }

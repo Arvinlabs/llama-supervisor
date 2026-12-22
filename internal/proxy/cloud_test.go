@@ -1195,8 +1195,16 @@ func TestCloudRoutesOnExactTokenize(t *testing.T) {
 		t.Fatalf("/tokenize Authorization = %q, want the global backend key", tokenizeAuth)
 	}
 
-	atomic.StoreInt32(&tokens, 100) // fits comfortably: local
-	post()
+	// a different, smaller prompt (the previous body would hit the estimator's
+	// prefix cache and keep its exact count): the mock now reports 100 tokens,
+	// which fits comfortably, so this request stays local
+	atomic.StoreInt32(&tokens, 100)
+	resp, err := http.Post(srv.URL+completionsPath, "application/json", bytes.NewReader(bigChatBody('g', 10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
 	if cloudRec.hit(completionsPath) != 1 || localRec.hit(completionsPath) != 1 {
 		t.Fatalf("a 100-token prompt must stay local: cloud=%d local=%d",
 			cloudRec.hit(completionsPath), localRec.hit(completionsPath))
