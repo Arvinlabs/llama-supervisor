@@ -6,6 +6,17 @@
 // guess: when the counter cannot count the text (a failing call, a text
 // too large to count) the estimate is an error, and the caller keeps the
 // request local instead of guessing
+//
+// Growing conversations are counted incrementally: the estimator remembers the
+// prompt text of its recent estimates in a small LRU (one entry per active
+// conversation), and when the new text extends a cached text as a prefix (the
+// usual append-a-turn pattern, where system, tools and the earlier messages
+// are byte-identical) only the new suffix is sent to the counter - the shared
+// prefix's count is reused instead of recounted. Concurrent conversations each
+// keep their own cached prefix, so interleaved requests still hit. The split
+// point is trimmed back to a whitespace boundary so BPE tokens do not straddle
+// it; the boundary can still shift the count by a token or two, which the
+// caller's estimate margin absorbs
 package tokenest
 
 import (
@@ -16,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -121,9 +133,33 @@ func (c *tiktokenCounter) Count(_ context.Context, text string) (int, error) {
 	return n, nil
 }
 
-// Estimator estimates the prompt token size of chat completion request bodies
+// prefixCacheEntries is how many conversations' prompt prefixes the estimator
+// remembers: with concurrent conversations the single-entry cache would be
+// evicted by every switch, so an LRU keeps each active conversation's growing
+// prefix (the scan is linear over at most this many entries, which is cheap
+// next to a tokenize call)
+const prefixCacheEntries = 16
+
+// prefixCacheMaxBytes caps the total prompt text the cache holds, so many
+// long conversations cannot grow its memory without bound (the least
+// recently used entries are dropped first)
+const prefixCacheMaxBytes = 32 << 20
+
+// prefixEntry is one cached conversation's prompt text and its total token count
+type prefixEntry struct {
+	text   string
+	tokens int
+}
+
+// Estimator estimates the prompt token size of chat completion request bodies.
+// It also caches the prompt prefixes of recent estimates (an LRU of up to
+// prefixCacheEntries conversations), so requests from concurrent conversations
+// each reuse their own prefix and count just their new suffix
 type Estimator struct {
 	counter textCounter
+
+	mu    sync.Mutex    // guards the cache below
+	cache []prefixEntry // most recently used first
 }
 
 // New builds an estimator that counts the prompt text with the local backend's
@@ -159,6 +195,7 @@ func (e *Estimator) CounterName() string {
 type Result struct {
 	Tokens int // the estimated total prompt tokens (text + images + per-message/per-call overhead)
 	Text   int // the token count of the prompt text from the configured counter
+	Reused int // tokens of the prompt text reused from the previous estimate's shared prefix (0 when the whole text was recounted)
 	Images int // the number of image parts (counted at a fixed allowance, not texted)
 	NMsg   int // the number of messages
 	Calls  int // the number of tool calls
@@ -167,8 +204,11 @@ type Result struct {
 
 // Estimate returns the prompt token size of one chat completion request body:
 // the prompt text token count from the configured counter, plus the image
-// parts and the chat template's per-message overhead. It fails - never guesses
-// - when the counter cannot count the text. A body without any text yields the
+// parts and the chat template's per-message overhead. The text count is
+// incremental: a text that extends the previous estimate's text as a prefix
+// counts only the new suffix, reusing the shared prefix's count (Result.Reused
+// reports how many tokens came from the cache). It fails - never guesses -
+// when the counter cannot count the text. A body without any text yields the
 // fixed parts only (0 for a body without messages, which the caller treats as
 // "cannot judge, keep it local")
 func (e *Estimator) Estimate(ctx context.Context, body []byte) (Result, error) {
@@ -179,14 +219,101 @@ func (e *Estimator) Estimate(ctx context.Context, body []byte) (Result, error) {
 		if len(text) > maxTokenizeBytes {
 			return res, fmt.Errorf("prompt text too large to count (%d bytes)", len(text))
 		}
-		n, err := e.counter.Count(ctx, text)
+		n, reused, err := e.countText(ctx, text)
 		if err != nil {
 			return res, err
 		}
 		res.Text = n
+		res.Reused = reused
 	}
 	res.Tokens = res.Text + defaultImageTokens*images + perMessageOverhead*nMsg
 	return res, nil
+}
+
+// countText counts the tokens of the prompt text, reusing the prefix cache:
+// the cached entry sharing the longest prefix with the new text (the
+// append-a-turn pattern of whichever conversation this request belongs to)
+// contributes its count, and only the new suffix goes to the counter; with no
+// reusable entry the whole text is counted. The cache is updated with the new
+// text and its total count. The split point is trimmed back to a whitespace
+// boundary so the two counted pieces do not end/start inside the same word
+// (BPE would otherwise merge tokens across the split); the boundary can still
+// shift the total by a token or two, which the estimate margin absorbs
+func (e *Estimator) countText(ctx context.Context, text string) (tokens, reused int, err error) {
+	e.mu.Lock()
+	best, bestN := -1, 0
+	for i := range e.cache {
+		if n := trimToBoundary(commonPrefixLen(e.cache[i].text, text), text); n > bestN {
+			best, bestN = i, n
+		}
+	}
+	if bestN > 0 {
+		prevTokens := e.cache[best].tokens
+		e.mu.Unlock()
+		suffix, serr := e.counter.Count(ctx, text[bestN:])
+		if serr != nil {
+			return 0, 0, serr
+		}
+		e.store(text, prevTokens+suffix)
+		return prevTokens + suffix, prevTokens, nil
+	}
+	e.mu.Unlock()
+	full, err := e.counter.Count(ctx, text)
+	if err != nil {
+		return 0, 0, err
+	}
+	e.store(text, full)
+	return full, 0, nil
+}
+
+// store records a text and its total token count as the most recently used
+// cache entry, evicting the least recently used entries beyond the entry-count
+// and total-bytes caps
+func (e *Estimator) store(text string, tokens int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cache = append([]prefixEntry{{text: text, tokens: tokens}}, e.cache...)
+	total := 0
+	for _, en := range e.cache {
+		total += len(en.text)
+	}
+	for len(e.cache) > prefixCacheEntries || (total > prefixCacheMaxBytes && len(e.cache) > 1) {
+		last := e.cache[len(e.cache)-1]
+		e.cache = e.cache[:len(e.cache)-1]
+		total -= len(last.text)
+	}
+}
+
+// commonPrefixLen returns the length of the longest byte prefix the two texts
+// share
+func commonPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// trimToBoundary walks the common prefix length back to a split point that
+// does not fall inside a word: while the byte before the split is an ASCII
+// letter or digit (which BPE keeps merging with the following bytes), the
+// split moves one byte earlier, so the counted suffix starts at (or right
+// after) a word boundary. Non-ASCII bytes (CJK, emoji, ...) are left as
+// safe split points: cl100k-family encodings tokenize them per character
+func trimToBoundary(n int, text string) int {
+	for n > 0 && isWordByte(text[n-1]) {
+		n--
+	}
+	return n
+}
+
+// isWordByte reports whether the byte continues an ASCII word (letters, digits)
+func isWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // extractPrompt pulls the prompt text (in request order), the number of image

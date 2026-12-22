@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -33,6 +34,200 @@ func tokenizeServer(t *testing.T, n int, wantText string) *httptest.Server {
 		sb.WriteString(`]}`)
 		_, _ = w.Write([]byte(sb.String()))
 	}))
+}
+
+// fakeCounter counts the text as runes and records every text it was asked
+// to count, so a test can assert what the prefix cache actually sent
+type fakeCounter struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeCounter) Count(_ context.Context, text string) (int, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, text)
+	f.mu.Unlock()
+	return len([]rune(text)), nil
+}
+
+func (f *fakeCounter) lastCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// the prefix cache: a text that extends the previous one counts only the new
+// suffix (split at a whitespace boundary), reusing the cached prefix's count;
+// a text that does not extend it is recounted in full
+func TestEstimateReusesThePrefix(t *testing.T) {
+	fc := &fakeCounter{}
+	e := &Estimator{counter: fc}
+
+	turn := func(content string) []byte {
+		return []byte(`{"messages":[{"role":"user","content":"` + content + `"}]}`)
+	}
+	first, err := e.Estimate(context.Background(), turn("hello world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Text != 11 || first.Reused != 0 {
+		t.Fatalf("first Estimate = %+v; want Text 11, Reused 0", first)
+	}
+
+	// appends a turn: the new text extends the cached one, only the suffix
+	// ("world, and more", split after the space so the word starts fresh)
+	// goes to the counter
+	second, err := e.Estimate(context.Background(), turn("hello world, and more"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Text != 26 || second.Reused != 11 {
+		t.Fatalf("second Estimate = %+v; want Text 11+15=26, Reused 11", second)
+	}
+
+	// a text that shares no reusable prefix is recounted in full
+	third, err := e.Estimate(context.Background(), turn("goodbye"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Text != 7 || third.Reused != 0 {
+		t.Fatalf("third Estimate = %+v; want Text 7, Reused 0", third)
+	}
+
+	want := []string{"hello world", "world, and more", "goodbye"}
+	got := fc.lastCalls()
+	if len(got) != len(want) {
+		t.Fatalf("counter calls = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("counter call %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// concurrent conversations: interleaved requests from two growing chats each
+// reuse their own cached prefix (the LRU keeps both), so neither pays for a
+// full recount on every turn
+func TestEstimateReusesMultipleConversations(t *testing.T) {
+	fc := &fakeCounter{}
+	e := &Estimator{counter: fc}
+
+	conv := func(system, content string) []byte {
+		return []byte(`{"system":"` + system + `","messages":[{"role":"user","content":"` + content + `"}]}`)
+	}
+	// turn 1 of each conversation: counted in full
+	a1, err := e.Estimate(context.Background(), conv("AAA", "alpha question"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := e.Estimate(context.Background(), conv("BBB", "beta question"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.Reused != 0 || b1.Reused != 0 {
+		t.Fatalf("first turns reused prefixes: A %+v, B %+v; want Reused 0", a1, b1)
+	}
+
+	// turn 2 of each, interleaved: each extends its own cached text
+	a2, err := e.Estimate(context.Background(), conv("AAA", "alpha question follow-up"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := e.Estimate(context.Background(), conv("BBB", "beta question once more"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.Reused != len("AAAalpha question") {
+		t.Errorf("A turn 2 Reused = %d, want %d (A's cached prefix)", a2.Reused, len("AAAalpha question"))
+	}
+	if b2.Reused != len("BBBbeta question") {
+		t.Errorf("B turn 2 Reused = %d, want %d (B's cached prefix)", b2.Reused, len("BBBbeta question"))
+	}
+
+	// 4 counter calls, each carrying only the new suffix from turn 2 on
+	want := []string{
+		"AAAalpha question",
+		"BBBbeta question",
+		"question follow-up",
+		"question once more",
+	}
+	got := fc.lastCalls()
+	if len(got) != len(want) {
+		t.Fatalf("counter calls = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("counter call %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// the reuse goes through the backend counter too: the second /tokenize call
+// carries only the new suffix, not the whole growing prompt
+func TestEstimatePrefixReuseWithBackend(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		payloads = append(payloads, string(b))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"tokens":[1,2,3]}`))
+	}))
+	defer srv.Close()
+	e := New(srv.URL, "")
+
+	turn := func(content string) []byte {
+		return []byte(`{"messages":[{"role":"user","content":"` + content + `"}]}`)
+	}
+	if _, err := e.Estimate(context.Background(), turn("hello world")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Estimate(context.Background(), turn("hello world, and more"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the mock backend answers 3 tokens per call: the cached prefix contributes
+	// its cached 3, the suffix adds another 3
+	if got.Reused != 3 || got.Text != 6 {
+		t.Errorf("Estimate = %+v; want Text 6, Reused 3 (the cached prefix's count)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("got %d /tokenize calls, want 2", len(payloads))
+	}
+	if !strings.Contains(payloads[1], `"content":"world, and more"`) {
+		t.Errorf("second /tokenize payload = %s, want only the new suffix", payloads[1])
+	}
+}
+
+// with the real tiktoken counter the reused-prefix estimate stays close to the
+// exact count of the full text (the boundary split costs at most a token or two)
+func TestEstimatePrefixReuseStaysAccurate(t *testing.T) {
+	e := NewTiktoken("")
+	turn := func(content string) []byte {
+		return []byte(`{"messages":[{"role":"user","content":"` + content + `"}]}`)
+	}
+	if _, err := e.Estimate(context.Background(), turn("The quick brown fox jumps")); err != nil {
+		t.Fatal(err)
+	}
+	growing := "The quick brown fox jumps over the lazy dog, then it sleeps all day"
+	got, err := e.Estimate(context.Background(), turn(growing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact, err := NewTiktoken("").Estimate(context.Background(), turn(growing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Reused == 0 {
+		t.Fatalf("Reused = 0, want the shared prefix counted once")
+	}
+	if diff := got.Text - exact.Text; diff < -2 || diff > 2 {
+		t.Errorf("reused-prefix Text = %d, exact = %d; want within 2 tokens", got.Text, exact.Text)
+	}
 }
 
 func TestExtractPrompt(t *testing.T) {

@@ -183,8 +183,8 @@ func (cr *cloudRouter) Route(ctx context.Context, r *http.Request) bool {
 	// are only approximated): it is scaled by the margin before the decision, the
 	// exact output reserve is not
 	route := int(float64(est.Tokens)*cr.estimateMargin)+reserve > limit
-	log.Printf("[cloud] est=%d (raw %d, margin %g, images %d, msgs %d, calls %d, tools %dB, reserve %d, tokenizer %s) limit=%d (n_ctx=%d) -> %s",
-		int(float64(est.Tokens)*cr.estimateMargin)+reserve, est.Tokens, cr.estimateMargin,
+	log.Printf("[cloud] est=%d (raw %d, reuse %d, margin %g, images %d, msgs %d, calls %d, tools %dB, reserve %d, tokenizer %s) limit=%d (n_ctx=%d) -> %s",
+		int(float64(est.Tokens)*cr.estimateMargin)+reserve, est.Tokens, est.Reused, cr.estimateMargin,
 		est.Images, est.NMsg, est.Calls, est.Tools, reserve, cr.tokenizerName, limit, nctx, targetName(route))
 	return route
 }
